@@ -5,21 +5,23 @@
 
 ## 在做
 
-**无在施工工单**：记忆接力一期 + 数据安全 + 归档瘦身七单已收（2026-11-19，账在 `归档.md`）。
+**在施工**：工单44（压缩前历史折叠区 → `DIRECTOR.md`）已签发，2026-11-23，待 builder 施工。
+**上一批已收**：记忆接力一期 + 数据安全 + 归档瘦身七单（2026-11-19，账在 `归档.md`）。
 **本次发版**：0.1.48 已发市场（commit `6645640`）——会话行右键换自绘菜单「复制 jsonl 路径」。
-**工作区干净**：此前 668 行 WIP 已由并行会话落地（`custom` 渲染见 `bb66b35`）。
+**工作区干净**：HEAD `e6d03c7`；此前 668 行 WIP 已由并行会话落地（`custom` 渲染见 `bb66b35`）。
 
 ## 待办（按优先级）
 
-1. **`applyState` 只认 `⏱` 前缀**：state 帧会清掉刚冻结的用时（既有 bug，非拆分引入），未立票。
-2. **记忆二期未开**：接管摘要（`session_before_compact` 返回 `{compaction}`）需另立单；开口前先调预算（样本已到 3993/4000）。
-3. **真机验收 9 个域**：清单在 `docs/history/交接-webview拆分完成.md` §七，每域对应一个 `git revert <commit>`。
-4. **6b 页面级 chrome** 未搬（≈230 行，可选；不做 `main.ts` 368 行也可维护）。
-5. 小债：`DIRECTOR.md` 只读属性已去掉、未设回；全局 `~/.pi/agent/AGENTS.md` 不加「边干边记」（已商量）。
+1. **记忆二期未开**：接管摘要（`session_before_compact` 返回 `{compaction}`）需另立单；开口前先调预算（样本已到 3993/4000）。
+2. **真机验收 9 个域**：清单在 `docs/history/交接-webview拆分完成.md` §七，每域对应一个 `git revert <commit>`。
+3. **6b 页面级 chrome** 未搬（≈230 行，可选；不做 `main.ts` 368 行也可维护）。
+4. 小债：`DIRECTOR.md` 只读属性已去掉、未设回；全局 `~/.pi/agent/AGENTS.md` 不加「边干边记」（已商量）。
+
+> 已销：`applyState` 只认 `⏱` 前缀（state 帧清掉冻结用时）——`177f9cf`+`ffc99f0` 改显式 `statusKind` 修好，2026-11-23 复核撤下。
 
 ## 风险
 
-- **12 个拆分单真机 0 单验过**（只到 compile + 回归 + 逐字核对 + headless 探针），行为不对按 §七 表逐域 revert。
+- **12 个拆分单未逐域真机验过**（只到 compile + 回归 + 逐字核对 + headless 探针）；口径按 DIRECTOR：用户持续使用无异常 → 判事实通过，出问题按 §七 表逐域 revert。
 - **harness 运行副本版本只升不降**：回退插件版本不会自动降级，需把 `<agentDir>/extensions/subagent`（及 `memory`）改名或删掉才会重同步。
 - **近期定的文档/流程规则未经实战检验**（AGENTS 瘦身、docs 分层、PROGRESS 滚动窗口），不好用直接改，不要因为「文档写了」就硬守。
 
@@ -30,7 +32,7 @@
 | 回滚锚点 | tag `baseline-before-split` = `9530019`（单刀 `git revert <commit>`） |
 | 安装包 | **不存**，`npm run package` 现打（任意 commit 都能重建） |
 | 拆分总账 | `docs/history/交接-webview拆分完成.md`（12 刀 commit 表 + 待验清单） |
-| 架构与事故 | `docs/decisions.md`（17 节，§十七 = 压缩机制） |
+| 架构与事故 | `docs/decisions.md`（19 节；§十七 压缩机制 = 本次工单44 的事实基础，§十八 记忆分层，§十九 并发 git index） |
 | 记忆机制 | `harness/memory/{index.ts,digest.ts}` + `harness/memory/harness.json` v1 |
 | 工单索引 | `归档.md`（只存结论 + commit） |
 | 交接会话 jsonl | `~/.pi/agent/sessions/--D--work-docs-pi test-pi-vscode--/2026-11-18T08-29-53-267Z_01a1edc6-d4f3-75ed-8bf3-21e0eb1ca403.jsonl` |

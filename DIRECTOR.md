@@ -25,7 +25,7 @@
 > 协作流水：pi 施工 → 用户发 `1`/`111` 给总监 → 总监 review 并更新本文件。
 > 已完成工单、验收历史、账目/排队/守则等回顾性内容见 [归档.md](归档.md)（只留施工指令）；
 > 角色职责见 [总监.md](总监.md) / [施工方.md](施工方.md)；插件通用约定见 [AGENTS.md](AGENTS.md)。
-> 最后更新：2026-11-19 **记忆接力一期 + 数据安全 + 文档瘦身七单收官**（34/36/37/38/39/40/41，账在 归档.md 同日条目；此前 webview/main.ts 拆分战役 3269→368 行亦已收官，详表 `docs/history/交接-webview拆分完成.md`）。当前无待施工工单。真机验收判定事实通过（用户持续使用无异常，9 个域不再逐项跑）；`slim-subagent-frames.mjs` 债已还清（36 `3dce0de` 修六条 + 40 `f52b4b3` 加 `--force-real` 二次确认），禁 `--apply` 的口径撤销。仍遗留：`applyState` 冻结用时口径待立票；6b 页面 chrome 可跳；压缩指针 `role:"custom"` 面板不渲染（模型看得见、用户看不见，阻塞于他人 WIP）。
+> 最后更新：2026-11-19 **记忆接力一期 + 数据安全 + 文档瘦身七单收官**（34/36/37/38/39/40/41，账在 归档.md 同日条目；此前 webview/main.ts 拆分战役 3269→368 行亦已收官，详表 `docs/history/交接-webview拆分完成.md`）。当前无待施工工单。真机验收判定事实通过（用户持续使用无异常，9 个域不再逐项跑）；`slim-subagent-frames.mjs` 债已还清（36 `3dce0de` 修六条 + 40 `f52b4b3` 加 `--force-real` 二次确认），禁 `--apply` 的口径撤销。仍遗留：6b 页面 chrome 可跳（可选）。**2026-11-23 复核清账**：`applyState` 冻结用时口径已修（`177f9cf`+`ffc99f0`，工单42 残留3b，改显式 `statusKind`）、压缩指针 `role:"custom"` 面板已渲染（`bb66b35` 工单43 + `edd1f22` 快路径补刀）——两条自本行撤销，其余状态未变。
 > 前情：2026-11-16 用户拍板「ops-panel 驱动接入这个需求整个砍掉」→ 工单33 判死（全文已迁 归档.md），控制面命令与授权层代码同批删除；契约文档《交接-ops-panel-驱动接入.md》《交接-工单33-runPrompt.md》已删。前情：工单32 全链收单（964d92c/c5fd56b/86e67a7/7070a48/热修三连，见工单区注记）；用户拍板放宽 webview/main.ts ES5 var 限制。
 > 前情：09-20 验收循环（五）：工单30 拆除验收通过结单（grep 零命中/compile 绿/逐 hunk 归属干净/原生 APPEND_SYSTEM.md 未误伤，纯拆除无实测项）；工单27 回收全链路闭环。
 
@@ -38,6 +38,42 @@
 > **工单号一律阿拉伯数字**（工单23 起，用户拍板 2026-09-15；存量编号不改）
 
 > 历史：工单33 判死、工单32 收单存查（两单全文均已迁 归档.md）。
+
+### 工单44（2026-11-23 签发）：压缩前历史折叠区——「记录不能凭空减少」
+
+**背景（已取证，勿重查）**：用户在看光幕里的一次真压缩（会话 `--d--work-world--/2026-11-20T07-29-15-121Z_01a1f7dc….jsonl`：651,482 token，压缩点 2026-11-23T05:06:13Z，`firstKeptEntryId=e8c2f8a2` = 04:49:37、第 37577 行）。压缩后用户消息列表只剩 04:59 起的 8 条，用户以为记录丢了。
+**但 jsonl 一条没删**：37,717 行、`parentId` 链零悬空、压缩只 append 了一行（29.6KB 摘要）。
+**根因**（bundle `chunk-44DLKSKE.js`）：pi 1.5.0 `compact()` → `appendCompaction()` → `_refreshFinalizedContext()` 里
+`this.agent.state.messages = this.sessionManager.buildSessionProjection().messages`，而 `buildSessionProjection` 才应用
+`firstKeptEntryId`；面板转录的数据源正是 `client.getMessages()`（`piCore.ts:586`）＝活上下文，不是 jsonl。
+`compaction_end` → `postUiState()`（`piCore.ts:2916`）整体重拉，DOM 当场从「全量」塌成「摘要 + 压缩点之后」。
+现有折叠块（0.0.95 工单二十一）只是把摘要画出来，**压缩点之前的记录没有任何渲染路径**——这是设计缺一块，不是 bug。
+
+**范围（两刀，先 A 后 B，各自可单独验收）**
+
+刀A 活会话压缩不塌陷（零 I/O）：`webview/features/messageList.ts` 的 `renderAll(list)` 在收到新 list 时不再清 root 重画，
+而是把旧 DOM 的消息段整体收进「压缩前历史」折叠区（一行 header：`↑ 压缩前的 N 条 · 点击展开`，默认收起挂在
+`makeCompaction` 折叠块上方）。判据只用「新 list 是否出现 `role:"compactionSummary"`」这一条，不做内容猜测。
+
+刀B 重开已压缩会话（复用已有内存，**不新增读盘路径**）：boot 快路径 `fastRenderMessagesFromJsonl`（`piCore.ts:128`）的结果
+现在 2~7s 后被权威 render 覆盖并丢弃 → 留作折叠区数据源（`fastRenderMsgs` 字段已存在）。快路径不可用（fresh、失败、
+`restoreBlocked`）时回退宿主按需流式读 jsonl，**读到 `firstKeptEntryId` 那一行即停（destroy）**，设 30MB / 5,000 条上限，
+超出在折叠区脚注「更早的 N 条省略」。
+
+**分区规则（硬，验收按它判）**：以 `firstKeptEntryId` 为界，之前的全归折叠区、之后的全归消息区，两份**绝不重叠**；
+对齐不上宁可整体收进折叠区，不许同一条渲染两次。
+
+**边界（不许顺手做）**：① 不改 `state.messages` 语义、不改 `render` 协议既有字段（新字段只许追加在 `protocol.ts` 文末）；
+② 折叠区内容**不进** LLM 上下文、不进 token/花费统计、不参与还原守卫；③ 不做「jsonl 全量平铺」（已否：与 `context_edit`
+语义冲突、700MB 会话不可控）；④ 不动 `sessionsView`/`transcriptTab`/world 侧 reader；⑤ `index.html` 不许长 CSS/JS，样式进 assets；
+⑥ webview tsc 零报错，不许 `@ts-nocheck`。
+
+**验证**：① 压缩后消息条数不减，顶部多出折叠区；② 展开折叠区，最后一条 = 压缩点前最后一条（本机样本
+`2026-11-23T04:49:37.838Z` 那条 assistant）；③ 316MB / 714MB 会话启动耗时不变（折叠区默认收起、不落 DOM）；
+④ `/compact` 后页脚 token 占比照常下降；⑤ `npm run compile` 全绿 + 全套 `npm run test:*` 零回退；
+⑥ 新增单测：分区纯函数（对齐 / 不重复 / 上限截断），加进 `npm test` 脚本表。
+
+**交接**：REPORT 写 `.pi/reports/REPORT-t44.md`，欠账与真机待验项列尾部。派单书以 `task` 参数为准，不落文件。
 
 ## 攒包小刀（随下一版，可与任意工单顺带，不许混笔）
 
