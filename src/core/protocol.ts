@@ -824,7 +824,8 @@ export type HostToWebview =
   | LiveSyncMsg
   | CtxDetailMsg
   | UiStateMsg
-  | CustomNoteMsg;
+  | CustomNoteMsg
+  | PreCompactMsg;
 
 /* ══════════════ pi RPC 命令响应（宿主 ← pi） ══════════════ */
 
@@ -1063,4 +1064,21 @@ export interface CustomNoteMsg {
   text: string;
   /** pi 的 message.timestamp（ms）；缺省 = 老数据没带，webview 不显示时间 */
   timestamp?: number;
+}
+
+/** 工单44 刀B：压缩前历史（重开已压缩会话、且快路径没把那段画进 DOM 时的**按需补齐**）。
+ *
+ *  为什么是独立消息而不是往 render/uiState 里塞字段：`render.messages` / `uiState.messages`
+ *  是「活上下文投影」（pi 的 session.messages，以 firstKeptEntryId 为界过滤过），语义不许改；
+ *  折叠区是纯展示补偿，**不进** LLM 上下文、不进 token/花费统计、不参与还原守卫。
+ *  两份数据分开走，边界才不会被后来的「顺手优化」糊掉。
+ *
+ *  载荷约定：messages 是 firstKeptEntryId **之前**的历史（文件顺序 = 时间顺序），
+ *  与消息区绝不重叠；webview 侧还会用时间戳锚点再截一次（domain/preCompaction.ts）。
+ *  omitted > 0 表示更早的条数因上限没读进来（折叠区脚注显示）。 */
+export interface PreCompactMsg {
+  type: "preCompact";
+  messages: SessionMessage[];
+  /** 因上限被省略的更早条数（0 = 一条没省） */
+  omitted: number;
 }

@@ -38,6 +38,9 @@ import { buildUsage, deriveUnitPrices } from "../domain/usageTotals";
 import { estimateCost, parsePriceTable, type PriceTable } from "../domain/priceTable";
 import { samePath } from "../domain/pathKey";
 import { readLedgerRows } from "./subagentLedger";
+import { messageFromSessionEntry } from "../domain/sessionEntry";
+import { scanJsonlPrefix } from "../domain/jsonlPrefix";
+import { keptStartIndex } from "../domain/preCompaction";
 import { toolDetail } from "../domain/toolDetail";
 import type { HostCapabilities } from "./hostCapabilities";
 
@@ -124,25 +127,17 @@ export interface FootData {
  *  - 只原样搬运 `content`（`string | Content[]` 都交给 customMessageText 拼文本），
  *    不在快路径里另写拼串逻辑。
  *  - 顺序 = 文件行序（jsonl 追加即时间序）：不排序、不去重、不折叠。
- *  半行/坏行跳过（进程被杀的尾部常态），不因一行坏掉丢整份历史。 */
+ *  半行/坏行跳过（进程被杀的尾部常态），不因一行坏掉丢整份历史。
+ *
+ *  映射本身（entry → 消息）在 domain/sessionEntry.ts：工单44 刀B 的按需前缀读
+ *  （domain/jsonlPrefix.ts）吃同一份，两处都认 `custom_message` 才是「不分裂」。 */
 export function fastRenderMessagesFromJsonl(text: string): SessionMessage[] {
   const msgs: SessionMessage[] = [];
   for (const ln of text.split("\n")) {
     if (!ln.trim()) continue;
     try {
-      const e = JSON.parse(ln);
-      if (e && e.type === "message" && e.message) {
-        msgs.push(e.message);
-      } else if (e && e.type === "custom_message") {
-        // display 原样透传（缺省就是 false 语义，由谓词判定）；timestamp 有则带，缺则不补假值
-        msgs.push({
-          role: "custom",
-          customType: e.customType,
-          content: e.content,
-          display: e.display,
-          ...(e.timestamp != null ? { timestamp: e.timestamp } : {}),
-        });
-      }
+      const m = messageFromSessionEntry(JSON.parse(ln));
+      if (m) msgs.push(m as SessionMessage);
     } catch { /* 崩溃尾部半行跳过 */ }
   }
   return msgs;
@@ -230,6 +225,14 @@ export class PiCore {
   /** A 刀（2026-09-23）：快路径渲染过的消息缓存——启动期（pi init 未翻真）postUiState
    *  用它出首帧，不再等 init；boot 链尾权威 render/postUiState 仍会覆盖为真值 */
   private fastRenderMsgs: any[] | null = null;
+  /** 工单44：快路径那批消息是从哪个会话文件读的。折叠区数据源只在「同一文件」时成立
+   *  （启动了 A、用户又切到 B 的会话里，A 的历史不能拿来当 B 的前史）。 */
+  private fastRenderFile: string | null = null;
+  /** 工单44 刀B：按需补读的压缩前历史缓存（key = 会话文件|firstKeptEntryId）。
+   *  只留最近 2 个：来回切两个已压缩会话时不重复读盘，又不让历史正文在内存里堆。 */
+  private preCompactCache = new Map<string, { messages: any[]; omitted: number }>();
+  /** 正在扫的 key（防同会话重绘连发触发重叠扫描） */
+  private preCompactInflight = new Set<string>();
   /** 页脚真值缓存（2026-10-19 状态栏 bug）：collectState 成功即更新；启动期（booting）的
    *  uiState 占位帧用它出页脚，不发空 foot 把「— 思考 —」钉在状态栏上（实测 boot 窗口 2~29s） */
   private lastFoot: FootData | null = null;
@@ -561,6 +564,7 @@ export class PiCore {
             );
             if (msgs.length) {
               this.fastRenderMsgs = msgs;
+              this.fastRenderFile = last; // 工单44：只有「同一会话文件」的那份才能当折叠区数据源
               this.post({ type: "render", messages: msgs });
               mark("fast-render");
             }
@@ -586,6 +590,9 @@ export class PiCore {
         this.post({ type: "render", messages: this.webviewMessages(d?.messages ?? []) });
         mark("render");
         this.replaySubagentRuns(d?.messages ?? []);
+        // 工单44 刀B：压缩过的会话——快路径那段历史还在 webview 里就让前端自己折（刀A），
+        // 不在才按需补读（不阻塞 boot：void，读完发 preCompact 帧）
+        void this.maybePushPreCompact(d?.messages ?? []);
         // F′ 刀：boot 链尾终值快照（0.1.42 修法取回）——真值必达兕底：中途丢的 state/render
         // 由这次原子 uiState 一次补齐（含页脚模型/思考/会话名），此后不再「无人再刷」
         void this.postUiState();
@@ -691,6 +698,62 @@ export class PiCore {
    *  四处（快路径/启动/切会话/收工重绘）同一口径，禁止各写一份。 */
   private webviewMessages(msgs: SessionMessage[]): SessionMessage[] {
     return filterCustomMessagesForWebview(msgs);
+  }
+
+  /** 工单44 刀B：重开已压缩会话时，把「压缩点之前那段」补给 webview 的折叠区。
+   *
+   *  背景：压缩后 `session.messages` 只剩「摘要 + 压缩点之后」（pi 的 buildSessionProjection
+   *  按 firstKeptEntryId 过滤），那段历史只存在于 jsonl 里。两条数据源，优先级固定：
+   *  ① **快路径**（boot 时 `fastRenderMessagesFromJsonl` 整读）：它已经把全量历史画进 webview，
+   *     前端只需「折起来」（刀A 的零 I/O 路径）——这里直接 return，不再读盘；
+   *  ② **按需前缀读**（domain/jsonlPrefix.ts）：快路径没跑/失败（freshTab、restoreBlocked、
+   *     700MB 撞 readFileSync 字符串上限）或换了会话（webview 里那份 DOM 属于别的会话）时，
+   *     流式读到 firstKeptEntryId 那一行即停，封顶 30MB / 5000 条。
+   *
+   *  三处不能忘的红线：① 只发 preCompact 帧，不碰 state.messages 语义、不改 render 载荷；
+   *  ② 不 await（boot/切会话主链路不许被读盘挡住）；③ 失败一律静默退化——折叠区是补偿，
+   *  不是链路必需品。 */
+  private async maybePushPreCompact(msgs: any[]): Promise<void> {
+    try {
+      if (!msgs.some((m) => m && m.role === "compactionSummary")) return;
+      const file = this.currentSessionFile;
+      const cmp = this.client?.lastCompaction();
+      if (!file || !cmp || !cmp.firstKeptEntryId) return;
+      // 消息区条数 = 最后一条摘要之后的条数（pi 的 compaction 带 systemMessage 时，摘要前
+      // 还挂一条合成前言，不能直接拿「非摘要条数」当消息区条数）
+      const kept = msgs.length - keptStartIndex(msgs);
+      // ① 快路径就位且是同一个会话：那段历史就在 webview 的 DOM 里，前端自己折（刀A）
+      if (this.fastRenderFile === file && this.fastRenderMsgs && this.fastRenderMsgs.length > kept) return;
+      const key = file + "|" + cmp.firstKeptEntryId;
+      const cached = this.preCompactCache.get(key);
+      if (cached) {
+        this.post({ type: "preCompact", messages: this.webviewMessages(cached.messages), omitted: cached.omitted });
+        return;
+      }
+      if (this.preCompactInflight.has(key)) return;
+      this.preCompactInflight.add(key);
+      try {
+        const res = await scanJsonlPrefix(file, cmp.firstKeptEntryId);
+        this.dbg(
+          "pre-compact scan stop=" + res.stop + " msgs=" + res.messages.length +
+            " omitted=" + res.omitted + " key=" + key
+        );
+        // 只有读到边界才可信（撞上限/读失败 = 不知道边界在哪，宁可不折也不错标）
+        if (res.stop !== "boundary" || !res.messages.length) return;
+        const row = { messages: res.messages, omitted: res.omitted };
+        this.preCompactCache.set(key, row);
+        while (this.preCompactCache.size > 2) {
+          const oldest = this.preCompactCache.keys().next().value;
+          if (oldest === undefined) break;
+          this.preCompactCache.delete(oldest);
+        }
+        this.post({ type: "preCompact", messages: this.webviewMessages(res.messages), omitted: res.omitted });
+      } finally {
+        this.preCompactInflight.delete(key);
+      }
+    } catch {
+      /* 静默：折叠区缺失不影响任何主链路 */
+    }
   }
 
   /** UI 真相全量重发（工单十五刀5）：webview 不自养影子状态，页签切回/重建时由核心把
@@ -2060,6 +2123,9 @@ export class PiCore {
       const d = await client.getMessages();
       this.post({ type: "render", messages: this.webviewMessages(d?.messages ?? []) });
       this.replaySubagentRuns(d?.messages ?? []);
+      // 工单44 刀B：切到已压缩会话——webview 里那份 DOM 属于上一个会话，刀A 无从折叠，
+      // 只能宿主按需补读（不 await：切会话不能被读盘挡住）
+      void this.maybePushPreCompact(d?.messages ?? []);
       this.post({ type: "notice", text: this.L.sessionRestored });
       await this.refreshState();
     } catch (err: any) {
@@ -2591,6 +2657,9 @@ export class PiCore {
         }
         this.post({ type: "render", messages: this.webviewMessages(msgs) });
         this.replaySubagentRuns(msgs);
+        // 工单44 刀B：收工重绘也会带着压缩摘要（自动压缩刚跑完就是这一跳）。
+        // 快路径同文件且盖住边界时内部直接 return（刀A 折叠），否则按需补读。
+        void this.maybePushPreCompact(msgs);
       } catch {
         // ignore
       }
@@ -3055,6 +3124,9 @@ const GATE_PASS_TYPES = new Set<string>([
   // 上下文用量弹层（2026-11-05）：交互应答类，与快照无顺序依赖。不在这张表里会被闸门
   // 扣住，用户在快照窗口内点开弹层就转圈等下一次 flush
   "ctxDetail",
+  // 工单44 刀B：压缩前历史是「另一次读盘的结果」，与 uiState 快照无顺序依赖（不是帧流），
+  // 被闸门扣住就直接丢了（闸门只标重跑 uiState，不重放其余帧）——补读就白读了
+  "preCompact",
 ]);
 
 /** 从消息 content 里抽纯文本（核心与 adapter 共用；adapter 的会话预览读取也用它） */

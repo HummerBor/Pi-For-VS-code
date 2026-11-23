@@ -437,6 +437,8 @@ export function initSessionView(deps: SessionViewDeps): SessionViewApi {
   var addUser = msgList.addUser; var renderAll = msgList.renderAll;
   // 工单43：扩展注入的 custom 消息实时上屏（宿主 customNote 帧 → 同一条提示条）
   var addCustomNote = msgList.addCustomNote;
+  // 工单44 刀B：宿主按需补读的压缩前历史——只填折叠区，不碰消息区（分区口径在 domain/preCompaction）
+  var applyPreCompact = msgList.applyPreCompact;
   // notice / clearNotice 用函数声明（提升）转调：composer 的 deps 在本函数更早处求值，
   // 那时 var 别名还没赋值（undefined）；函数声明不受这个顺序影响
   function notice(text) { msgList.notice(text); }
@@ -541,6 +543,10 @@ export function initSessionView(deps: SessionViewDeps): SessionViewApi {
     }
     else if (m.type === 'busy') { ctxPop.setBusy(!!m.value); setBusy(m.value, m.elapsedMs); }
     else if (m.type === 'render') { built = true; clearNotice(); /* render=会话上下文整体替换（切历史/新建/fork/导入），旧 toast 属上一段会话，随边界清掉（事故：切历史后旧「已恢复会话」残留叠加——lastNotice 只在 send() 清，renderAll 又把旧 toast 重挂进新会话）。跨重渲存续只为同会话 uiState 重渲服务，此处不清会每次切换叠一条 */ renderQ.setRenderPending(m.messages); renderQ.scheduleRender(); } // 延后一拍：让刚到的用户气泡先上屏，再慢慢重绘全页
+    // 工单44 刀B：压缩前历史（宿主按需流式读出来的那段）——只填折叠区数据源。
+    // 不进 renderAll 的消息流、不进上下文/统计（边界①②）。放在 render 之后到达也无妨：
+    // applyPreCompact 自己找压缩块插位（详见 messageList.ts 的 mountPreFold）
+    else if (m.type === 'preCompact') applyPreCompact(m.messages, m.omitted);
     else if (m.type === 'liveSync') { renderQ.setLiveSyncPending(m.message); renderQ.scheduleRender(); } // 刀5b：续接重定基，排在 render 之后同一拍执行（顺序由 flushRender 保证）
     else if (m.type === 'queue') {
       queueN = (m.steering ? m.steering.length : 0) + (m.followUp ? m.followUp.length : 0); renderStatus();

@@ -535,6 +535,30 @@ export class PiClient {
     return this.ready().then(() => ({ messages: PiClient.snapshot(this.session.messages) }));
   }
 
+  /** 工单44 刀B：本会话最近一次压缩的边界（`firstKeptEntryId`）。
+   *
+   *  数据源是 pi 已经装进内存的 session entries（`SessionManager.getEntries()`：
+   *  switchSession 时整份 jsonl 已解析过），所以这里**不读盘、零 IO**——只是把「压缩点在哪」
+   *  这个事实从 pi 的账本里取出来。webview 侧需要的「压缩前历史」正文另由
+   *  domain/jsonlPrefix.ts 按需流式补齐（那段不在 pi 的内存投影里，只可能在文件里）。
+   *
+   *  没有压缩 / 会话未就绪 → null（调用方据此不做任何事）。 */
+  lastCompaction(): { firstKeptEntryId: string; timestamp?: string } | null {
+    try {
+      const sm: any = (this.session as any)?.sessionManager;
+      const entries: any[] = sm?.getEntries?.() ?? [];
+      for (let i = entries.length - 1; i >= 0; i--) {
+        const e = entries[i];
+        if (e && e.type === "compaction" && typeof e.firstKeptEntryId === "string") {
+          return e.timestamp ? { firstKeptEntryId: e.firstKeptEntryId, timestamp: e.timestamp } : { firstKeptEntryId: e.firstKeptEntryId };
+        }
+      }
+    } catch {
+      /* 未就绪/版本差异：当作没有压缩，功能静默退化（不挡主链路） */
+    }
+    return null;
+  }
+
   /** 同步真读拼成 RPC get_state 的形状（字段含义见 protocol.ts GetStateResult） */
   getState(): Promise<GetStateResult> {
     return this.ready().then(() => {
