@@ -742,6 +742,32 @@ details.think.compaction-flash>summary {
   overflow-y: auto;
 }
 
+/* ── 工单44：压缩前历史折叠区 ──
+   压缩把「活上下文」按 firstKeptEntryId 截断，这段历史只可能在折叠区里看到。
+   默认收起（正文一条不落 DOM，大会话启动耗时不受影响）；展开后是可滚动的只读档案。
+   样式复用 .think 的 details/summary 心智，但**不**降低不透明度到思考块那种程度——
+   它是记录，不是推理草稿。 */
+details.pre-compact {
+  margin: 6px 0 8px;
+  font-size: 12px;
+  opacity: .85;
+}
+
+details.pre-compact>summary {
+  cursor: pointer;
+  user-select: none;
+  font-weight: 500;
+}
+
+/* 展开后限高内部滚动：1399 条历史展开也不把整页拉成一条几万像素的滚动条 */
+.pre-compact-body {
+  max-height: 60vh;
+  overflow-y: auto;
+  margin-top: 6px;
+  padding-left: 8px;
+  border-left: 2px solid var(--vscode-panel-border, rgba(128, 128, 128, .4));
+}
+
 .tool {
   font-family: var(--vscode-editor-font-family, monospace);
   font-size: 11px;

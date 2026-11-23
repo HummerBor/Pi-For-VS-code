@@ -189,6 +189,12 @@ export const STRINGS: Record<Lang, Record<string, any>> = {
     compactionFail: "⚠ 上下文压缩失败: ",
     // 工单二十一：压缩边界的折叠块（对齐 pi TUI CompactionSummaryMessageComponent）
     compactionSummary: "⌄ 上下文已压缩，此前历史已折叠为摘要（原 {n} tokens）",
+    // ── 压缩前历史折叠区（工单44）──
+    // 压缩把「活上下文」按 firstKeptEntryId 截断，jsonl 一条没删：折叠区把压缩点之前那段
+    // 原样还给用户（展开才渲染），避免「记录凭空减少」。{n} = 条数（不是 token）
+    preCompactionFold: "↑ 压缩前的 {n} 条 · 点击展开",
+    // 超上限时更早那段没读进来（宁缺不错），脚注里说清省略了多少条
+    preCompactionOmitted: "（更早的 {n} 条未载入）",
     // ── 本次改动条 + QuickPick（工单七）──
     changesCount: "✦ 本轮改动 {n} 个文件",
     changesView: "查看改动",
@@ -716,6 +722,9 @@ export const STRINGS: Record<Lang, Record<string, any>> = {
     compactionFail: "⚠ Context compaction failed: ",
     // Ticket 21: collapsible block for the compaction boundary (mirrors pi TUI CompactionSummaryMessageComponent)
     compactionSummary: "⌄ Context compacted — earlier history folded into a summary ({n} tokens)",
+    // 工单44：压缩前历史折叠区（见 zh 侧注释）
+    preCompactionFold: "↑ {n} messages before compaction · click to expand",
+    preCompactionOmitted: "({n} earlier messages not loaded)",
     // ── Changes bar + QuickPick (ticket 7) ──
     changesCount: "✦ {n} file(s) changed this run",
     changesView: "Review changes",

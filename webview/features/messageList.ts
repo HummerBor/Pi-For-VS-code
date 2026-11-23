@@ -28,6 +28,15 @@ import { isEditRetryable } from "../../src/domain/errorClass"; // 余额/配额/
 // 工单43：`role:"custom"` 消息的挑选口径（display 语义/黑名单/文本拼接）在 domain 层，
 // 与宿主侧 piCore.webviewMessages 同一份——两边各写一分必对不上（同 R8 总闸的教训）
 import { customMessageText, isRenderableCustomMessage } from "../../src/domain/customMessage";
+// 工单44：压缩前历史的分区口径（折叠区 ⊆ 上一版 list、消息区 = 新 list，两份绝不重叠）。
+// 边界判定/时间戳护栏/刀B 的截断全在纯函数里，本模块只负责“什么时候折、怎么画”。
+import {
+  countCompactionSummaries,
+  foldLengthBeforeKept,
+  keptStartIndex,
+  splitPreCompaction,
+  tsOf,
+} from "../../src/domain/preCompaction";
 
 export interface MessageListDeps {
   /** 消息区根（原 makeSessionView 的 root） */
@@ -282,6 +291,19 @@ export function initMessageList(deps: MessageListDeps) {
   var lastNotice = '';
   var seenCompactions = -1; // 折叠块计数基线：-1=未立基线（首渲不跳顶），增大=新压缩
   var compactBarShownAt = -1; // 已弹过条的压缩计数（防同轮重渲重弹；dismiss 后置 = seenCompactions）
+  // ── 工单44：压缩前历史折叠区（每组视图一套）──
+  /** 上次重绘用的 list = 「压缩点之前那段」的数据源（刀A 零 I/O 的根据：历史已在内存里） */
+  var lastList: any[] | null = null;
+  /** 上次重绘时 list 里的压缩摘要条数：新 list 里变多 = 发生了一次新压缩（唯一触发判据） */
+  var lastSummaryCount = 0;
+  /** 折叠区数据：msgs = 压缩点之前的消息（按时间顺序）；omitted = 更早没载入的条数；
+   *  anchor = 消息区首条的消息时间戳（刀B 去重用）；host = 数据来自宿主 preCompact 帧 */
+  var preFold: { msgs: any[]; omitted: number; anchor: number | null; host: boolean } | null = null;
+  /** 折叠块 DOM：一旦建好就跟随重绘重挂（展开态/已渲染的正文不丢）；数据变了才重建 */
+  var preFoldEl: any = null;
+  /** 正文是否已渲染：默认收起 = 一条不落 DOM（大会话启动耗时不能因它回退） */
+  var preFoldRendered = false;
+  function dropPreFold() { preFold = null; preFoldEl = null; preFoldRendered = false; }
   function notice(text) {
     if (/扩展已加载/.test(text)) return;
     // 同文 toast 不叠挂（插话→点暂停→点取回事故实测）：retrieveTaken 被流式思考块隔开后不再命中
@@ -355,20 +377,33 @@ export function initMessageList(deps: MessageListDeps) {
     root.appendChild(makeCustomNote(customType, text, timestamp));
     scroll();
   }
-  function renderAll(list) {
-    setOlSuspend(true); // 重绘期逐条 addUser 不重建轨道（O(N²)），结尾一次建好
-    root.innerHTML = '';
-    liveReset();
-    resetToolRows(); // 工具行索引作废（重绘后 DOM 全换，见 features/toolRows.ts 的 resetToolRows）
-    if (!list || !list.length) {
-      if (welcomeHTML) { root.innerHTML = welcomeHTML; duckInto(root); pickTip(root.querySelector('#welcome')); }
-      setOlSuspend(false);
-      outlineRebuild(); // 空会话无锚点，轨道自动隐藏
-      return;
+  /** 用户消息 content → 气泡显示的文本 + 代码上下文/附件元数。
+   *  工单44 从 renderAll 的循环里原字抽出：压缩前历史（折叠区档案视图）要同一套前缀剥离，
+   *  否则同一条消息在消息区和折叠区显示得不一样（剥离规则只许一份）。 */
+  function userParts(content) {
+    var ut = textOf(content); var ui = null; var ufiles = 0;
+    var ccm = ut.match(/^--- 代码上下文: (.+?) \((.+?)\) ---\n/);
+    if (ccm) {
+      ui = ccm[1] + ' ' + ccm[2];
+      var eIdx = ut.indexOf('\n--- 代码上下文结束 ---\n');
+      if (eIdx > 0) { ut = ut.slice(eIdx + '\n--- 代码上下文结束 ---\n'.length); if (ut.charAt(0) === '\n') ut = ut.slice(1); }
+      else { var ci2 = ut.lastIndexOf('\n```\n\n'); ut = ci2 > ccm[0].length ? ut.slice(ci2 + 6) : ut.slice(ccm[0].length); } // 老格式兑底
     }
-    setLinkifyEnabled(false); // 老消息不 linkify，循环到最近 15 条时再打开
-    var results = {};
-    var resultList = [];
+    var am2;
+    while ((am2 = ut.match(/^--- 附件: ([^\n]*) ---\n/))) {
+      var term2 = '\n--- 附件结束: ' + am2[1] + ' ---\n';
+      var ei2 = ut.indexOf(term2);
+      if (ei2 < 0) { var fb = ut.match(/^--- 附件: [^\n]* ---\n```\n[\s\S]*?\n```\n\n/); if (!fb) break; ut = ut.slice(fb[0].length); if (ut.charAt(0) === '\n') ut = ut.slice(1); continue; }
+      ufiles++;
+      ut = ut.slice(ei2 + term2.length);
+      if (ut.charAt(0) === '\n') ut = ut.slice(1);
+    }
+    return { text: ut, codeInfo: ui, files: ufiles, imgs: imgsOf(content) };
+  }
+
+  /** toolResult 索引（toolCallId → 结果，带上顺序兑底表）——整树重绘与折叠区档案视图共用 */
+  function indexToolResults(list) {
+    var results = {}; var resultList = [];
     for (var k = 0; k < list.length; k++) {
       var rr = list[k];
       if (rr.role === 'toolResult') {
@@ -377,6 +412,175 @@ export function initMessageList(deps: MessageListDeps) {
         resultList.push(entry);
       }
     }
+    return { results: results, resultList: resultList };
+  }
+  /** 按 toolCallId 取结果，取不到就顺次兑底（与历史重绘原来的口径逐字一致） */
+  function matchResult(id, results, resultList) {
+    var res = (id && results[id]) || null;
+    if (!res) { for (var rp = 0; rp < resultList.length; rp++) { if (!resultList[rp].used) { res = resultList[rp]; break; } } }
+    if (res) res.used = true;
+    return res;
+  }
+
+  /** 压缩前历史的档案视图（工单44）：把“压缩点之前”的消息画进折叠区正文。
+   *
+   *  为什么不复用 renderAll 的循环：那个循环往 root 里画并带一整套副作用（sticky 哨兵/
+   *  大纲重建/工具行索引/linkify 总闸/滚动跟随），搬进折叠区会把“已归档的历史”当“现场”
+   *  重新接进三条交互链（工单28 粘住气泡 / 工单十八大纲 / 5c 工具行）——同一个气泡挂两次
+   *  观察器就是新事故。折叠区是**只读档案**：不挂 sticky、不进大纲、不建交互式工具行。
+   *  图片也不画缩略图（base64 在 1399 条历史里是纯内存负担，消息区已经有一份），
+   *  只保留文本 + renderRich 的 markdown。
+   *
+   *  代价（已知取舍）：工具调用在这里是静态行 + 截 1000 字的输出预（与历史重绘同口径的
+   *  截断，全量仍在 jsonl 里），不能像消息区那样点开分组/IN-OUT。折叠区默认收起，
+   *  1399 条历史只在用户主动展开时渲染一次，平时零 DOM 成本。 */
+  function renderArchive(box, list) {
+    if (!list || !list.length) return;
+    var idx = indexToolResults(list);
+    for (var i = 0; i < list.length; i++) {
+      var m = list[i];
+      if (!m) continue;
+      if (m.role === 'user') {
+        var up = userParts(m.content);
+        var ub = el('div', 'bubble user');
+        if (up.text) ub.textContent = up.text; else ub.innerHTML = ico('filecode', 12) + ' ' + L.codeCtxBubble;
+        box.appendChild(ub);
+      } else if (m.role === 'assistant') {
+        var b = el('div', 'bubble assistant');
+        var flushB = function () { if (b.childNodes.length) { box.appendChild(b); b = el('div', 'bubble assistant'); } };
+        if (Array.isArray(m.content)) {
+          for (var j = 0; j < m.content.length; j++) {
+            var c = m.content[j];
+            if (c && c.type === 'thinking' && c.thinking) b.appendChild(makeThink(c.thinking));
+            else if (c && c.type === 'text' && c.text) { var td = document.createElement('div'); renderRich(td, c.text); b.appendChild(td); }
+            else if (c && c.type === 'toolCall') {
+              flushB();
+              var det = toolDetail(c.arguments);
+              // 静态工具行：与 5c 历史重绘同 selectors（.tool / pre.code），但不接交互链
+              box.appendChild(el('div', 'tool', '⚙ ' + (c.name || 'tool') + (det ? ' · ' + det : '')));
+              var res = matchResult(c.id, idx.results, idx.resultList);
+              if (res && res.text != null && String(res.text).length) {
+                var pre = document.createElement('pre');
+                pre.className = 'code';
+                pre.textContent = String(res.text).slice(0, 1000);
+                box.appendChild(pre);
+              }
+            }
+          }
+        } else { renderRich(b, textOf(m.content)); }
+        flushB();
+      }
+      else if (m.role === 'bashExecution') { box.appendChild(el('div', 'tool ok', '! ' + m.command)); }
+      else if (m.role === 'compactionSummary') { box.appendChild(makeCompaction(m)); }
+      else if (m.role === 'custom') {
+        if (isRenderableCustomMessage(m)) box.appendChild(makeCustomNote(m.customType, customMessageText(m.content), m.timestamp));
+      }
+    }
+  }
+
+  /** 建折叠块（默认收起）：一行 header + 空 body；正文在首次展开时才渲染（一次，之后常驻） */
+  function makePreFoldEl() {
+    var d = document.createElement('details') as any;
+    d.className = 'think pre-compact';
+    var s = document.createElement('summary');
+    var n = preFold ? preFold.msgs.length : 0;
+    s.textContent = String(L.preCompactionFold || '').replace('{n}', String(n));
+    d.appendChild(s);
+    var body = el('div', 'pre-compact-body');
+    d.appendChild(body);
+    d.addEventListener('toggle', function () {
+      if (!d.open || preFoldRendered) return;
+      preFoldRendered = true;
+      if (preFold && preFold.omitted > 0) {
+        body.appendChild(el('div', 'notice', String(L.preCompactionOmitted || '').replace('{n}', String(preFold.omitted))));
+      }
+      renderArchive(body, preFold ? preFold.msgs : []);
+    });
+    return d;
+  }
+  /** 把折叠块挂到 root（无则现建）。位置固定：压缩摘要在哪它就在它上方（= 消息流顶） */
+  function mountPreFold() {
+    if (!preFold) { if (preFoldEl && preFoldEl.parentNode) preFoldEl.parentNode.removeChild(preFoldEl); return; }
+    if (!preFoldEl) { preFoldEl = makePreFoldEl(); preFoldRendered = false; }
+    var anchor = root.querySelector('details.compaction');
+    if (anchor && anchor.parentNode === root) root.insertBefore(preFoldEl, anchor);
+    else root.insertBefore(preFoldEl, root.firstChild);
+  }
+
+  /** 刀A：新 list 里出现**比以前多**的 compressionSummary = 刚发生一次压缩 → 把上一版里
+   *  压缩点之前那段收进折叠区。判据只用这一条，不猜“哪些是新的”（不做文本比对/不剥末条）。
+   *
+   *  数据源是**上一版 list**（已在内存，零 I/O）而不是 DOM：这样后续每一次 uiState 重绘
+   *  （压缩条/忙闲/切换）都能把折叠区重挂回来；把旧 DOM 节点搬进 details 的写法活不过
+   *  下一次整树重绘（工单十八“丢现场”同款）。 */
+  function collectPreCompaction(list) {
+    var cc = countCompactionSummaries(list);
+    var prev = lastList;
+    if (cc > lastSummaryCount && prev && prev.length) {
+      var sp = splitPreCompaction(prev, list);
+      if (sp.aligned && sp.foldCount > 0) {
+        var fresh = prev.slice(0, sp.foldCount);
+        var known = preFold ? preFold.msgs : [];
+        // 多次压缩：更早的那段在前，本次新折进来的在后（时间顺序不倒）
+        preFold = { msgs: known.concat(fresh), omitted: preFold ? preFold.omitted : 0, anchor: tsOf(firstKept(list)), host: false };
+        preFoldEl = null; preFoldRendered = false;
+      }
+    } else if (!cc && preFold) {
+      // 当前这段没有压缩摘要 = 换了一段会话（新建/fork/切走）：上一段的前史不许跟着走
+      dropPreFold();
+    }
+    lastSummaryCount = cc;
+    lastList = list;
+  }
+  /** 消息区首条（压缩摘要**之后**那条）= 边界消息，刀B 的时间戳锚点。
+   *  ⚠ 不能用「第一条非摘要」：pi 的 compaction 条目若带 systemMessage，投影是
+   *  [systemMessage, compactionSummary]（样本实证，见 domain/preCompaction.ts 的
+   *  keptStartIndex 注释）——拿合成前言当锚点会让时间戳对不上，折叠区整段建不出来。 */
+  function firstKept(list) {
+    if (!list || !list.length) return null;
+    return list[keptStartIndex(list)] || null;
+  }
+
+  /** 刀B：宿主按需补读的压缩前历史到货（preCompact 帧）。
+   *  只当数据源，不碰消息区；用时间戳锚点再截一次（同一条绝不画两遍），
+   *  同一锚点重复到货（切走又切回、宿主缓存重发）只替换不叠加。 */
+  function applyPreCompact(msgs, omitted) {
+    if (!lastList || !countCompactionSummaries(lastList)) return;
+    var anchorMsg = firstKept(lastList);
+    var anchor = tsOf(anchorMsg);
+    var n = foldLengthBeforeKept(msgs || [], anchor == null ? null : anchor);
+    if (n <= 0) return;
+    var sliced = (msgs || []).slice(0, n);
+    if (preFold && preFold.host && preFold.anchor === anchor) {
+      preFold.msgs = sliced; preFold.omitted = omitted || 0;
+    } else {
+      var known = preFold ? preFold.msgs : [];
+      preFold = { msgs: known.concat(sliced), omitted: (omitted || 0) + (preFold ? preFold.omitted : 0), anchor: anchor, host: true };
+    }
+    preFoldEl = null; preFoldRendered = false;
+    mountPreFold();
+  }
+
+  function renderAll(list) {
+    // 工单44 刀A：先把「该不该折」算完（要用上一版 list），再清 root 重画
+    collectPreCompaction(list);
+    setOlSuspend(true); // 重绘期逐条 addUser 不重建轨道（O(N²)），结尾一次建好
+    root.innerHTML = '';
+    liveReset();
+    resetToolRows(); // 工具行索引作废（重绘后 DOM 全换，见 features/toolRows.ts 的 resetToolRows）
+    if (!list || !list.length) {
+      dropPreFold(); // 空会话没有压缩边界，折叠区跟着作废
+      if (welcomeHTML) { root.innerHTML = welcomeHTML; duckInto(root); pickTip(root.querySelector('#welcome')); }
+      setOlSuspend(false);
+      outlineRebuild(); // 空会话无锚点，轨道自动隐藏
+      return;
+    }
+    // 折叠区先挂在顶上（在 makeCompaction 折叠块上方）——它默认收起，正文一条不落 DOM
+    if (preFold) mountPreFold();
+    setLinkifyEnabled(false); // 老消息不 linkify，循环到最近 15 条时再打开
+    var idx = indexToolResults(list);
+    var results = idx.results;
+    var resultList = idx.resultList;
     function historyDetail(args: unknown) {
       // 已并入共享实现（DIRECTOR 工单三）：与宿主流式工具行同一摘要逻辑，字段并集 + 首字符串兑底
       return toolDetail(args);
@@ -391,25 +595,9 @@ export function initMessageList(deps: MessageListDeps) {
       if (i >= list.length - 15) setLinkifyEnabled(true);
       var m = list[i];
       if (m.role === 'user') {
-        var ut = textOf(m.content); var ui = null; var ufiles = 0;
-        var ccm = ut.match(/^--- 代码上下文: (.+?) \((.+?)\) ---\n/);
-        if (ccm) {
-          ui = ccm[1] + ' ' + ccm[2];
-          var eIdx = ut.indexOf('\n--- 代码上下文结束 ---\n');
-          if (eIdx > 0) { ut = ut.slice(eIdx + '\n--- 代码上下文结束 ---\n'.length); if (ut.charAt(0) === '\n') ut = ut.slice(1); }
-          else { var ci2 = ut.lastIndexOf('\n```\n\n'); ut = ci2 > ccm[0].length ? ut.slice(ci2 + 6) : ut.slice(ccm[0].length); } // 老格式兑底
-        }
-        var am2;
-        while ((am2 = ut.match(/^--- 附件: ([^\n]*) ---\n/))) {
-          var term2 = '\n--- 附件结束: ' + am2[1] + ' ---\n';
-          var ei2 = ut.indexOf(term2);
-          if (ei2 < 0) { var fb = ut.match(/^--- 附件: [^\n]* ---\n```\n[\s\S]*?\n```\n\n/); if (!fb) break; ut = ut.slice(fb[0].length); if (ut.charAt(0) === '\n') ut = ut.slice(1); continue; }
-          ufiles++;
-          ut = ut.slice(ei2 + term2.length);
-          if (ut.charAt(0) === '\n') ut = ut.slice(1);
-        }
-        var uimgs = imgsOf(m.content); // 工单31：content 里的 image 项直画缩略图（原数图死引用已删——pi 落盘 user 消息无 attachments 字段，重开丢数字的根因）
-        addUser(ut, uimgs.length, ui, ufiles, uimgs);
+        // 工单44：前缀剥离（代码上下文/附件）抽成 userParts，与折叠区档案视图同一份
+        var up = userParts(m.content); // 工单31：content 里的 image 项直画缩略图（原数图死引用已删——pi 落盘 user 消息无 attachments 字段，重开丢数字的根因）
+        addUser(up.text, up.imgs.length, up.codeInfo, up.files, up.imgs);
       }
       else if (m.role === 'assistant') {
         var b = el('div', 'bubble assistant');
@@ -427,9 +615,8 @@ export function initMessageList(deps: MessageListDeps) {
               var hid = c.id || ('h' + i + '_' + j);
               var det = historyDetail(c.arguments);
               toolStart(hid, c.name, det, true);
-              var res = (c.id && results[c.id]) || null;
-              if (!res) { for (var rp = 0; rp < resultList.length; rp++) { if (!resultList[rp].used) { res = resultList[rp]; break; } } }
-              if (res) { res.used = true; toolEnd(hid, c.name, res.isError, res.text != null ? String(res.text).slice(0, 1000) : res.text, det); }
+              var res = matchResult(c.id, results, resultList);
+              if (res) { toolEnd(hid, c.name, res.isError, res.text != null ? String(res.text).slice(0, 1000) : res.text, det); }
               // 子 agent 历史重绘不建浮窗/卡片（用户拍板：消息流只留工具行，浮窗只属 LIVE）——
               // 否则恢复会话时旧 run 的 final 快照会凭空弹出浮窗；历史看工具行 OUT 文本即可
             }
@@ -470,7 +657,8 @@ export function initMessageList(deps: MessageListDeps) {
     setOlSuspend(false);
     outlineRebuild(); // 整树重绘完 → 重建轨道（bubble 全新 DOM，旧锚点全作废）
     // 压缩完成 → 浮动条（2026-09-20 用户拍板：自动跳顶难受，仿「查看改动」条浮动提示）。
-    // 折叠块在消息区最顶（压缩点前历史已被替换，它前面没有消息），平时不可见——
+    // 折叠块在消息区最顶（工单44 之后它上方还可能有一个「压缩前历史」折叠区，
+    // 定位仍取 details.compaction 这个块本身），平时不可见——
     // 条常驻提示本轮有压缩，「查看压缩」定位到块（点击触发的高亮不搢流）。
     // 首渲只立基线（恢复旧会话不弹条）；count 增大才弹（同轮重渲不重复弹）
     var cc = 0;
@@ -508,6 +696,8 @@ export function initMessageList(deps: MessageListDeps) {
     addCustomNote: addCustomNote,
     /** 整树重绘（切历史 / uiState 快照 / 压缩后重建） */
     renderAll: renderAll,
+    /** 工单44 刀B：宿主按需补读的压缩前历史到货（preCompact 帧）——只当折叠区数据源 */
+    applyPreCompact: applyPreCompact,
     /** 瞬时 toast（同文去重、跨重渲重挂） */
     notice: notice,
     /** toast 周期边界（send 新回合 / render 整体替换会话时清） */
