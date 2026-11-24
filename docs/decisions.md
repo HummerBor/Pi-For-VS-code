@@ -207,6 +207,14 @@ SDK 侧（对话），登录终端必须找**真 node**：`piSdk.findNodeRuntime
 - 待做：`scripts/probe/session-digest.mjs` 原型（从 jsonl 提取意图时间线）；插件侧可在压缩后
   注入该摘要，替代不可靠的 LLM 摘要。
 - 跨会话仍然要人工维护的只有**待办**（新会话看不到旧会话 jsonl）—— 那就是 `PROGRESS.md` 的用途。
+- **压缩后的「视图变短」是读时行为，**不是**数据丢失**（2026-11-24 工单44 取证）：pi 1.5.0 `compact()` → `appendCompaction()` →
+  `_refreshFinalizedContext()` 把 `agent.state.messages` **换成** `buildSessionProjection().messages`；面板转录的数据源正是它，
+  所以压缩瞬间 DOM 塔成「摘要 + 压缩点之后」。补法 = 工单44 的折叠区（`src/domain/preCompaction.ts` 分区 + `jsonlPrefix.ts` 有界补读）。
+- **投影首条可能是合成前言**：compaction 条目带 `systemMessage` 时，投影是 `[system, compactionSummary, ...kept]`，摘要前挂一条
+  `role:"system"`（时间戳 = 压缩时间，jsonl 里没有）。拿边界必须用 `keptStartIndex = 最后一条摘要 + 1`，
+  「第一条非摘要」会把前言当边界 → 时间戳对不上、折叠区建不出来。
+- **时间戳有两只口径**：消息体 `message.timestamp`（ms 数或 ISO）与行级 `entry.timestamp`。拿锚点做对齐只许用一种，
+  注释要写清是哪只（工单44 验收曾把两只口径差当成虚报）。
 
 ## 十八、常驻记忆与压缩接力（2026-11-19 用户拍板的分层方案）
 

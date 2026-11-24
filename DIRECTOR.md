@@ -39,42 +39,6 @@
 
 > 历史：工单33 判死、工单32 收单存查（两单全文均已迁 归档.md）。
 
-### 工单44（2026-11-23 签发）：压缩前历史折叠区——「记录不能凭空减少」
-
-**背景（已取证，勿重查）**：用户在看光幕里的一次真压缩（会话 `--d--work-world--/2026-11-20T07-29-15-121Z_01a1f7dc….jsonl`：651,482 token，压缩点 2026-11-23T05:06:13Z，`firstKeptEntryId=e8c2f8a2` = 04:49:37、第 37577 行）。压缩后用户消息列表只剩 04:59 起的 8 条，用户以为记录丢了。
-**但 jsonl 一条没删**：37,717 行、`parentId` 链零悬空、压缩只 append 了一行（29.6KB 摘要）。
-**根因**（bundle `chunk-44DLKSKE.js`）：pi 1.5.0 `compact()` → `appendCompaction()` → `_refreshFinalizedContext()` 里
-`this.agent.state.messages = this.sessionManager.buildSessionProjection().messages`，而 `buildSessionProjection` 才应用
-`firstKeptEntryId`；面板转录的数据源正是 `client.getMessages()`（`piCore.ts:586`）＝活上下文，不是 jsonl。
-`compaction_end` → `postUiState()`（`piCore.ts:2916`）整体重拉，DOM 当场从「全量」塌成「摘要 + 压缩点之后」。
-现有折叠块（0.0.95 工单二十一）只是把摘要画出来，**压缩点之前的记录没有任何渲染路径**——这是设计缺一块，不是 bug。
-
-**范围（两刀，先 A 后 B，各自可单独验收）**
-
-刀A 活会话压缩不塌陷（零 I/O）：`webview/features/messageList.ts` 的 `renderAll(list)` 在收到新 list 时不再清 root 重画，
-而是把旧 DOM 的消息段整体收进「压缩前历史」折叠区（一行 header：`↑ 压缩前的 N 条 · 点击展开`，默认收起挂在
-`makeCompaction` 折叠块上方）。判据只用「新 list 是否出现 `role:"compactionSummary"`」这一条，不做内容猜测。
-
-刀B 重开已压缩会话（复用已有内存，**不新增读盘路径**）：boot 快路径 `fastRenderMessagesFromJsonl`（`piCore.ts:128`）的结果
-现在 2~7s 后被权威 render 覆盖并丢弃 → 留作折叠区数据源（`fastRenderMsgs` 字段已存在）。快路径不可用（fresh、失败、
-`restoreBlocked`）时回退宿主按需流式读 jsonl，**读到 `firstKeptEntryId` 那一行即停（destroy）**，设 30MB / 5,000 条上限，
-超出在折叠区脚注「更早的 N 条省略」。
-
-**分区规则（硬，验收按它判）**：以 `firstKeptEntryId` 为界，之前的全归折叠区、之后的全归消息区，两份**绝不重叠**；
-对齐不上宁可整体收进折叠区，不许同一条渲染两次。
-
-**边界（不许顺手做）**：① 不改 `state.messages` 语义、不改 `render` 协议既有字段（新字段只许追加在 `protocol.ts` 文末）；
-② 折叠区内容**不进** LLM 上下文、不进 token/花费统计、不参与还原守卫；③ 不做「jsonl 全量平铺」（已否：与 `context_edit`
-语义冲突、700MB 会话不可控）；④ 不动 `sessionsView`/`transcriptTab`/world 侧 reader；⑤ `index.html` 不许长 CSS/JS，样式进 assets；
-⑥ webview tsc 零报错，不许 `@ts-nocheck`。
-
-**验证**：① 压缩后消息条数不减，顶部多出折叠区；② 展开折叠区，最后一条 = 压缩点前最后一条（本机样本
-`2026-11-23T04:49:37.838Z` 那条 assistant）；③ 316MB / 714MB 会话启动耗时不变（折叠区默认收起、不落 DOM）；
-④ `/compact` 后页脚 token 占比照常下降；⑤ `npm run compile` 全绿 + 全套 `npm run test:*` 零回退；
-⑥ 新增单测：分区纯函数（对齐 / 不重复 / 上限截断），加进 `npm test` 脚本表。
-
-**交接**：REPORT 写 `.pi/reports/REPORT-t44.md`，欠账与真机待验项列尾部。派单书以 `task` 参数为准，不落文件。
-
 ## 攒包小刀（随下一版，可与任意工单顺带，不许混笔）
 
 > 2026-11-19 攒包：① `slim-subagent-frames.mjs` 干跑默认扫 4.1GB 真实会话根，无进度提示会像卡死 → 加一行进度（已扫 N/M）；
