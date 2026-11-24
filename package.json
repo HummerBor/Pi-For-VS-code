@@ -2,7 +2,7 @@
   "name": "pi-for-vscode",
   "displayName": "Pi For VSC",
   "description": "VS Code 图形界面 for pi coding agent（进程内直连）",
-  "version": "0.1.48",
+  "version": "0.1.49",
   "publisher": "HummerBor",
   "license": "MIT",
   "repository": {
@@ -207,10 +207,11 @@
     "test:statusbar": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/test/statusBar.test.mjs",
     "test:prefold": "node --experimental-transform-types --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --disable-warning=ExperimentalWarning scripts/test/preCompaction.test.mjs",
     "test:prefolddom": "node --experimental-transform-types --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --disable-warning=ExperimentalWarning scripts/test/preFoldDom.test.mjs",
-    "package": "node scripts/release/bump-version.mjs && npm run compile && npx @vscode/vsce package",
-    "release": "npm run compile && npx @vscode/vsce package",
+    "package": "node scripts/release/bump-version.mjs && npm run compile && npx @vscode/vsce package && node scripts/build/clean-vsix.mjs",
+    "release": "npm run compile && npx @vscode/vsce package && node scripts/build/clean-vsix.mjs",
     "ship": "node scripts/release/bump-from-market.mjs && npm run release && node scripts/release/publish.js",
-    "watch": "tsc -watch -p ./"
+    "watch": "tsc -watch -p ./",
+    "clean:vsix": "node scripts/build/clean-vsix.mjs"
   },
   "devDependencies": {
     "@earendil-works/pi-coding-agent": "^1.5.0",

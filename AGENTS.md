@@ -124,10 +124,13 @@
 | 命令 | 用途 |
 |---|---|
 | `npm run compile` | 完整构建（webview 类型检查 → vite → tsc），提交前必跑 |
-| `npm run package` | 本地打测试 vsix（自动 bump patch，不动 git） |
-| `npm run ship` | 正式发版一条龙（bump → 构建 → commit → push → publish） |
+| `npm run package` | 本地打测试 vsix（自动 bump patch，不动 git），完工自动清旧包 |
+| `npm run ship` | 正式发版一条龙（bump → 构建 → commit → push → publish），同样清旧包 |
 
 调试：F5（任务 `watch all`，tsc + vite 双 watch）。测试：`npm run test:<名字>`，全部在 `scripts/test/`。
+
+**vsix 只留两份**（2026-11-24 用户拍板）：保留集 = 最新构建 ∪ 已安装版本，其余删。判据在
+`scripts/build/clean-vsix.mjs`（`--dry` 干跑），别手工删留。一个不留＝没回滚（重包不等价，harness 只升不降），堆一堆＝分不清装哪个。
 
 ## 结构
 
