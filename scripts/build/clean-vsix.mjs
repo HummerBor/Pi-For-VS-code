@@ -8,8 +8,10 @@
 // 为什么不能留一堆：根目录 5 个 0.1.4x/0.1.5x 的 vsix（每个 3.7MB）全是误导 —— 装哪个才对、
 // 哪个是市场线、哪个是测试包，光看文件名分不出；`npm run package` 每跑一次还会再加一个。
 //
-// 判据（机械可判定，不靠自觉）：
+// 判据（机械可判定，不靠自觉）：**最终要剩两份** —— 新包 + 能回滚的那份。
 //   保留集 = { 仓库里版本号最大的 vsix } ∪ { 已安装目录里出现的版本对应的 vsix }
+//   若保下来不足两份，再补一个**次新**（正常情况“已装版本”就是次新，这两条等价；
+//   但刚清完又没新包时收窄到只剩一份，回滚就断了——用户 2026-11-24 拍板要求“最后剩两个”）。
 //   其余 `pi-for-vscode-*.vsix` 删除。
 // 已装版本怎么认：扫各编辑器扩展目录里 `hummerbor.pi-for-vscode-<版本>` 目录名。
 // 认得一个都没有 → 保守只删「比最新更旧的」（等于只留最新，但会打警告：
@@ -80,6 +82,17 @@ const newest = files[files.length - 1];
 const keep = new Set([newest.version]);
 for (const v of installed) keep.add(v);
 
+// 兜底：不足两份就补次新。为什么必须有这一条——「最新 + 已装」在「刚清完、还没打新包」时会重合
+// （只剩一份），下一次打包前如果出问题就没有包可退；用户口径是“最后剩下两个包”。
+if (keep.size < 2 && files.length >= 2) {
+	for (let i = files.length - 2; i >= 0; i--) {
+		if (!keep.has(files[i].version)) {
+			keep.add(files[i].version);
+			break;
+		}
+	}
+}
+
 const drop = files.filter((f) => !keep.has(f.version));
 
 console.log(`[clean-vsix] 仓库根 vsix ${files.length} 个；已装：${installed.size ? [...installed].join(", ") : "（未检出）"}`);
@@ -88,8 +101,8 @@ if (installed.size === 0) {
 }
 
 for (const f of files) {
+	const why = f.version === newest.version ? "最新构建" : installed.has(f.version) ? "当前已装（回滚用）" : "上一份（回滚用）";
 	const tag = keep.has(f.version) ? "保留" : "删除";
-	const why = f.version === newest.version ? "最新构建" : installed.has(f.version) ? "当前已装（回滚用）" : "旧包";
 	console.log(`  ${dry ? "[干跑]" : `[${tag}]`} ${f.file}  — ${keep.has(f.version) ? why : "旧包，无人在用"}`);
 }
 
@@ -118,3 +131,6 @@ console.log(
 	`[clean-vsix] ${dry ? "将删除" : "已删除"} ${removed} 个 / ${(bytes / 1e6).toFixed(1)}MB；` +
 		`保留 ${[...keep].filter((v) => files.some((f) => f.version === v)).join(", ") || "（无）"}`
 );
+if (files.length < 2) {
+	console.warn("[clean-vsix] 仓库里只有 1 个 vsix，凑不出回滚对——下次 npm run package 会补齐到两份");
+}

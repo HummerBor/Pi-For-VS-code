@@ -129,8 +129,8 @@
 
 调试：F5（任务 `watch all`，tsc + vite 双 watch）。测试：`npm run test:<名字>`，全部在 `scripts/test/`。
 
-**vsix 只留两份**（2026-11-24 用户拍板）：保留集 = 最新构建 ∪ 已安装版本，其余删。判据在
-`scripts/build/clean-vsix.mjs`（`--dry` 干跑），别手工删留。一个不留＝没回滚（重包不等价，harness 只升不降），堆一堆＝分不清装哪个。
+**vsix 最后剩两份**（2026-11-24 用户拍板）：保留集 = 最新构建 ∪ 已装版本，不足两份补次新；其余删。判据在
+`scripts/build/clean-vsix.mjs`（`--dry` 干跑），别手工删留。一份不回滚就断了（重包不等价、harness 只升不降），堆一堆分不清装哪个。
 
 ## 结构
 
