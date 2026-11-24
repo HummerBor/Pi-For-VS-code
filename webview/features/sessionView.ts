@@ -4,7 +4,8 @@
  * （changesPage / ctxPopover / composer / sticky / toolRows / liveStream / statusBar /
  * outline / messageList / renderQueue）、bindComposerOnce、bindViewEvents、handleMsg 整条
  * if/else 分派链、队列条（addQueuedDom / addQueued / renderNativeQueue / removeQueued /
- * rebuildQueuebar）、renderCodeChip、滚动跟随（scroll / followingEnd / suppressScroll）、
+ * rebuildQueuebar）、renderCodeChip、滚动跟随（scrollToBottom / scroll / followingEnd /
+ * suppressScroll / rootRO）、
  * 输入历史回溯（histNav / histIdx / histDraft）、视图尾部返回对象与 dispose。
  *
  * 为什么是 initSessionView(deps) 返回 makeView：每个 .session-view 是**完全隔离**的一套
@@ -341,6 +342,24 @@ export function initSessionView(deps: SessionViewDeps): SessionViewApi {
   // 非程序化滚动（用户拖滚动条/滚轮/触摸）才读一次布局判 followingEnd。流式时 delta
   // 改 DOM + 拉底全程零读布局，钉底同步无延迟；在底时误判定结果恒 true 无害
   var suppressScroll = false;
+  /** 程序化拉底**唯一实现**（scroll / 出口 forceScrollToBottom / 下方 rootRO 三处共用，不许留第二份）。
+   *
+   *  为什么写完要回读比对 scrollTop（t45 修，此前是「写值前无条件压标志」）：本来就在底部时
+   *  `root.scrollTop = root.scrollHeight` 值不变，浏览器**不派发** scroll 事件，压下的
+   *  suppressScroll 就永久残留 true —— 用户下一次真实滚动会被当成程序化滚动吞掉（followingEnd
+   *  不更新，表现为「往下滚不动 / 不跟到底」）。只有值真变了才会派发 scroll 事件，才需要屏蔽那一次。
+   *  回读比对的代价是一次布局读，远小于它一帧内被流式 tick 触发多次的量级（见下条注释）。
+   *
+   *  工单十九回归修复终版（替代两版被 revert 的 rAF 方案）：读写交错每帧两次强制布局
+   *  （layout thrashing）比不修还卡。终版思路：程序化滚动不判定，用户滚动才判定——
+   *  scroll() 拉底前压 suppressScroll 标志，本标志的 scroll 事件直接跳过（零布局读）；
+   *  非程序化滚动（用户拖滚动条/滚轮/触摸）才读一次布局判 followingEnd。流式时 delta
+   *  改 DOM + 拉底全程零读布局，钉底同步无延迟；在底时误判定结果恒 true 无害 */
+  function scrollToBottom() {
+    var before = root.scrollTop;
+    root.scrollTop = root.scrollHeight;
+    if (root.scrollTop !== before) suppressScroll = true; // 值真变了才派发 scroll 事件，才需屏蔽
+  }
   // 滚动监听已随每页签 root 建（makeRoot）；只有可见根会发 scroll 事件，写全局镜像即正确
   // 仅跟随时拉底：用户上滑读历史（followingEnd=false）后，流式 tick/notice 等所有调用点不再拽人
   function scroll() {
@@ -349,9 +368,21 @@ export function initSessionView(deps: SessionViewDeps): SessionViewApi {
     if (id !== getActiveTabId()) return;
     // 追加三：回复变长后补一次钉住判定（IO 只在 sentinel 越界瞬间回调，内容从短到长时不会再触发）
     sticky.pinCheck(); // R7：钉住判定只有这一条路（stickyQ 住 features/sticky.ts）
-    suppressScroll = true;
-    root.scrollTop = root.scrollHeight;
+    scrollToBottom();
   }
+  /** 消息区尺寸变化后贴底（t45 修）：面板拖高拖矮不改窗口尺寸，浏览器**保持 scrollTop 不动**——
+   *  变矮时 maxScroll 变大，「原本在底」就变成半路（往下滚不动 / 不跟到底）；变高时被钳到新 max。
+   *  所以监听 root 自身尺寸，而不是 window resize：拖侧栏/改面板高度不发 resize，页签
+   *  display:none↔可见也不发 resize（composer.ts 镜像层同一教训，那里也用了 RO）。
+   *  只在自己是活动页签时跟（后台 display:none 无布局，切回由 activateTab 补拉底），
+   *  用户在读历史（followingEnd=false）时绝不拽人。
+   *  RO 持有 root 强引用：dispose 里必须 disconnect，否则整棵已摘除的 DOM 留活（同 initOutline 红线）。 */
+  var rootRO = new ResizeObserver(function () {
+    if (id !== getActiveTabId()) return;
+    if (!followingEnd) return;
+    scrollToBottom();
+  });
+  rootRO.observe(root);
   // ── 消息大纲轨道（右缘一列短横线 = 每条用户消息一个锚点）：整块在 features/outline.ts ──
   // 本视图一套（锚点表 olAnchors、rAF 合顿标志、olSuspend 挂起开关、ResizeObserver 都在模块内
   // 独占，本文件不再持有同名变量）。注入的全是外部引用/回调，不复制状态：
@@ -619,7 +650,7 @@ export function initSessionView(deps: SessionViewDeps): SessionViewApi {
       refreshBusy: renderBusyUi, // 白 Working 兑底：切回页签按本页签真相重渲状态行（激活时调）
       show: function (on: boolean) { view.classList.toggle('offview', !on); },
       isFollowing: function () { return followingEnd; },
-      forceScrollToBottom: function () { suppressScroll = true; root.scrollTop = root.scrollHeight; },
+      forceScrollToBottom: function () { scrollToBottom(); }, // 唯一拉底实现（见 scrollToBottom）
       isBuilt: function () { return built; },
       /** 变更页开/合（Esc 与页内返回共用；数据刷新由宿主 changesPage 回来时重渲） */
       hasPage: changesPage.hasPage,
@@ -628,6 +659,7 @@ export function initSessionView(deps: SessionViewDeps): SessionViewApi {
       closeCtxPop: ctxPop.close,
       isCtxPopOpen: ctxPop.isOpen,
       dispose: function () {
+        rootRO.disconnect(); // 断开本视图消息区的 ResizeObserver（持有 root 强引用，不断开留活整棵 DOM）
         outline.dispose(); // 断开大纲轨道的 ResizeObserver（不断开则被观察的 root 连整棵 DOM 留活）
         ctxPop.dispose();
         statusBar.dispose(); // 状态行两块秒表（busyTimer/bootTickTimer）归 features/statusBar.ts 独占

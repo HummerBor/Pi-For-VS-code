@@ -1,7 +1,8 @@
 /**
  * 右缘「消息大纲轨道」（2026-11-24 第 5 刀子刀 5g，从 webview/main.ts 整块拆出）：
  * outlineRebuild / outlineResize / olText / olScan / olSpy + 状态 olAnchors / olSpyQueued /
- * olSuspend / olRO，以及挂在 root 上的 scroll spy 与 ResizeObserver。
+ * olSuspend / olRO，以及挂在 root 上的 scroll spy 与 ResizeObserver；挂在自己身上的 wheel
+ * 转交（轨道在边界时把滚轮让给消息区，防覆盖层吞滚轮）。
  *
  * 用户直令 2026-09-21（对齐 DeepSeek/Codex web）：右缘一列短横线 = 每条用户消息一个锚点；
  * hover 错峰展开文字列表、点击平滑跳转+闪烁、滚动时当前条平滑跟随。纯视图内 DOM 零协议新增；
@@ -135,6 +136,25 @@ export function initOutline(deps: OutlineDeps) {
     });
   }
   root.addEventListener('scroll', olSpy, { passive: true });
+  // 滚轮不许被覆盖层吞掉（t45）：#outline 是绝对定位覆盖在消息区右缘的独立滚动容器（右侧
+  // width 可展到 ~260px，hover 时 pointer-events:auto），鼠标落在轨道上时滚轮先滚轨道，消息区
+  // 纹丝不动——体感就是「下面还有内容但滚不动」。面板高度一变，轨道按新的 root.clientHeight
+  // 重摆位，命中面更大，所以更常见。
+  // 取舍：轨道**自身还能朝该方向滚**时（锚点多到 maxHeight 溢出）优先滚轨道，保留原有
+  // 「轨内浏览」能力；到边界或无溢出才把滚轮让给消息区（钳在 0..max，无滚动空间就不写）。
+  outlineEl.addEventListener('wheel', function (e) {
+    var dy = e.deltaY;
+    if (!dy) return;
+    var olMax = outlineEl.scrollHeight - outlineEl.clientHeight;
+    if (olMax > 0) {
+      var ost = outlineEl.scrollTop;
+      if (dy < 0 ? ost > 0 : ost < olMax) return; // 轨道还能滚 → 让给轨道（不 preventDefault）
+    }
+    var max = root.scrollHeight - root.clientHeight;
+    if (max <= 0) return; // 内容不够一屏：无滚动空间，不动 scrollTop
+    e.preventDefault();
+    root.scrollTop = Math.max(0, Math.min(max, root.scrollTop + dy));
+  }, { passive: false });
   // 轨道贴 .msg-root 可视区摆位：横幅/输入区高度变化、窗体缩放、切页签都触发 RO 重摆
   var olRO = new ResizeObserver(function () {
     outlineResize();
