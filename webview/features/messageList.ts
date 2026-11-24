@@ -294,16 +294,70 @@ export function initMessageList(deps: MessageListDeps) {
   // ── 工单44：压缩前历史折叠区（每组视图一套）──
   /** 上次重绘用的 list = 「压缩点之前那段」的数据源（刀A 零 I/O 的根据：历史已在内存里） */
   var lastList: any[] | null = null;
-  /** 上次重绘时 list 里的压缩摘要条数：新 list 里变多 = 发生了一次新压缩（唯一触发判据） */
+  /** 上次重绘时 list 里的压缩摘要条数：新 list 里变多 = 发生了一次新压缩（唯一的**折叠触发**判据）。
+   *  ⚠「同会话摘要只增不减」这个隐含前提**不成立**（2026-11-24 返修，独立验收 P0-1 实锤）：
+   *  切到另一个也已压缩的会话时条数会持平或下降。所以它只能回答「是不是又压了一次」，
+   *  绝不能拿来回答「折叠区还属于当前会话」——归属另有凭据（见 preFold.session / preFold.anchor）。 */
   var lastSummaryCount = 0;
+  /** 宿主声明的当前会话标识（`uiState`/`state` 的 `sessionFile` 现成字段，不新增载荷字段）。
+   *  折叠区归属的第一手凭据：宿主说换了会话，上一段的折叠区立刻作废。null = 宿主还没告知
+   *  （boot 早期页脚是占位帧），此时只能退回「prev→next 链条锚点」这一道判定。 */
+  var sessionFile: string | null = null;
   /** 折叠区数据：msgs = 压缩点之前的消息（按时间顺序）；omitted = 更早没载入的条数；
-   *  anchor = 消息区首条的消息时间戳（刀B 去重用）；host = 数据来自宿主 preCompact 帧 */
-  var preFold: { msgs: any[]; omitted: number; anchor: number | null; host: boolean } | null = null;
+   *  anchor = 消息区首条的时间戳（时间戳口径：**消息体 message.timestamp**，不是 jsonl 行级
+   *  entry.timestamp——两者相差几秒，样本实测 04:49:31.550Z vs 04:49:37.838Z）；
+   *  host = 数据来自宿主 preCompact 帧；session = 建区时宿主声明的会话文件
+   *  （null = 未知，只有 prev→next 链条锚点能证明归属） */
+  var preFold: { msgs: any[]; omitted: number; anchor: number | null; host: boolean; session: string | null } | null = null;
+  /** 宿主补读帧先存的队列（只在「帧带来的会话 ≠ 本视图当前会话」时用一次）：
+   *  切会话的帧序是 render → state/uiState → preCompact（缓存命中时 preCompact 还可能
+   *  先于 state），所以帧到的时候 webview 可能还不知道自己已经换成那份会话了。
+   *  直接丢 = B 的折叠区永远建不出来；直接挂 = B 的数据配 A 的锚点 = 串数据。
+   *  所以先存着，等 renderAll 证明「list 已是那份会话」再落（flushPendingHost）。 */
+  var pendingHost: { msgs: any[]; omitted: number; session: string; skip: string | null } | null = null;
   /** 折叠块 DOM：一旦建好就跟随重绘重挂（展开态/已渲染的正文不丢）；数据变了才重建 */
   var preFoldEl: any = null;
   /** 正文是否已渲染：默认收起 = 一条不落 DOM（大会话启动耗时不能因它回退） */
   var preFoldRendered = false;
-  function dropPreFold() { preFold = null; preFoldEl = null; preFoldRendered = false; }
+  /** 「压缩前历史过大（>30MB），未载入」那一行说明（P2-1）；带会话归属，免得跟着乱切 */
+  var preSkip: { reason: string; session: string | null } | null = null;
+  var preSkipEl: any = null;
+  /** 折叠区连同 DOM 一起作废——**必须摘 DOM**：宿主可能不随后重绘（例如只收到 state 帧），
+   *  只清数据会把 A 的折叠区留在 B 的页面上（P0-1 的第二次现形机会） */
+  function dropPreFold() {
+    if (preFoldEl && preFoldEl.parentNode) preFoldEl.parentNode.removeChild(preFoldEl);
+    preFold = null; preFoldEl = null; preFoldRendered = false;
+  }
+  function dropPreSkip() {
+    if (preSkipEl && preSkipEl.parentNode) preSkipEl.parentNode.removeChild(preSkipEl);
+    preSkipEl = null; preSkip = null;
+  }
+  /** 宿主告知当前会话文件（`uiState`/`state` 的 sessionFile，现成字段，不新增载荷）。
+   *  换会话 = 上一段的折叠区/说明作废。这是 P0-1（跨会话折叠区泄漏）的第一道闸：
+   *  「摘要条数」那条判据在「切到另一个同样已压缩的会话」时持平，挡不住，必须靠宿主标识。
+   *
+   *  两种更新方式（两者都不能瞎掉）：
+   *  - 折叠区**已带**别的会话标识 → 铁定是换会话，当场作废（连同上一段的 list 数据源）；
+   *  - 折叠区**没带**标识（建区时页脚还是占位帧、还没告诉文件）→ 打上当前标识留着。
+   *    不能在这里一刀切掉：boot 顺序是 render(快路径) → render(权威) → uiState(sessionFile)，
+   *    这时一刀切会把刚折好的历史丢掉（重开压缩会话的主功能直接没了）。
+   *    留下的风险由下一次重绘的锚点校验（foldBelongsTo）兜——链条断了照样 drop。 */
+  function noteSession(file) {
+    var f = file ? String(file) : '';
+    if (!f || f === sessionFile) return;
+    sessionFile = f;
+    if (preFold && preFold.session && preFold.session !== f) {
+      dropPreFold();
+      lastList = null; // 上一段的 list 不许再当折叠数据源（否则拿 A 的 list 去折 B 的消息）
+      lastSummaryCount = 0;
+    } else if (preFold) {
+      preFold.session = f;
+    }
+    if (preSkip && preSkip.session && preSkip.session !== f) dropPreSkip();
+    else if (preSkip) preSkip.session = f;
+    // 存着的宿主帧属于第三份会话（既不是旧也不是新）：直接丢
+    if (pendingHost && pendingHost.session !== f) pendingHost = null;
+  }
   function notice(text) {
     if (/扩展已加载/.test(text)) return;
     // 同文 toast 不叠挂（插话→点暂停→点取回事故实测）：retrieveTaken 被流式思考块隔开后不再命中
@@ -507,26 +561,57 @@ export function initMessageList(deps: MessageListDeps) {
     else root.insertBefore(preFoldEl, root.firstChild);
   }
 
+  /** 折叠区还属于当前这份 list 吗？（摘要条数没变时的归属证明，两道判据）
+   *  ① 宿主声明的会话文件对不上 → 不是；② 边界锚点对不上（prev→next 链条断了）→ 不是。
+   *  任一未知就只信已知的那道——宁可少一个折叠区，也不许把 A 的历史挂在 B 顶上。 */
+  function foldBelongsTo(list) {
+    if (!preFold) return false;
+    if (preFold.session && sessionFile && preFold.session !== sessionFile) return false;
+    var anchor = tsOf(firstKept(list));
+    if (preFold.anchor != null && anchor != null && preFold.anchor !== anchor) return false;
+    return true;
+  }
   /** 刀A：新 list 里出现**比以前多**的 compressionSummary = 刚发生一次压缩 → 把上一版里
    *  压缩点之前那段收进折叠区。判据只用这一条，不猜“哪些是新的”（不做文本比对/不剥末条）。
-   *
    *  数据源是**上一版 list**（已在内存，零 I/O）而不是 DOM：这样后续每一次 uiState 重绘
    *  （压缩条/忙闲/切换）都能把折叠区重挂回来；把旧 DOM 节点搬进 details 的写法活不过
-   *  下一次整树重绘（工单十八“丢现场”同款）。 */
+   *  下一次整树重绘（工单十八“丢现场”同款）。
+   *
+   *  四条作废路径（2026-11-24 返修，逐条对应独立验收 P0-1）：
+   *  ① 新 list 没有摘要（换到未压缩/新会话）；② 摘要条数**比上次少**（切到另一个摘要更少的
+   *  已压缩会话——旧代码只认「没摘要」，这条漏了）；③ `splitPreCompaction` 判 aligned=false
+   *  （prev 与 next 不是同一条链，只把 foldCount 置 0 而不清旧 preFold 就是泄漏的根因）；
+   *  ④ 条数没变但归属证明不成立（宿主说换了会话 / 锚点对不上）。
+   *  另：宿主 `noteSession` 报换会话时直接 drop，不等下一次 renderAll。 */
   function collectPreCompaction(list) {
     var cc = countCompactionSummaries(list);
     var prev = lastList;
+    if (!cc) dropPreFold(); // ① 换了一段没有压缩的会话：上一段的前史不许跟着走
+    else if (preFold && cc < lastSummaryCount) dropPreFold(); // ② 同会话压缩只会越压越多，变少=换了会话
     if (cc > lastSummaryCount && prev && prev.length) {
       var sp = splitPreCompaction(prev, list);
-      if (sp.aligned && sp.foldCount > 0) {
+      if (!sp.aligned) {
+        // ③ 对不齐 = prev 与 list 不是同一条链（跨会话 / context_edit 删过条 / 分支交叉）：
+        //    整体不折，且**上一次已建好的折叠区必须同时作废**——这是 P0-1 的根因所在
+        dropPreFold();
+      } else if (sp.foldCount > 0) {
+        // 跨会话不拼接：旧折叠区若属于别的会话（宿主标识对不上），先丢再按本次数据重建
+        if (preFold && preFold.session && sessionFile && preFold.session !== sessionFile) dropPreFold();
         var fresh = prev.slice(0, sp.foldCount);
         var known = preFold ? preFold.msgs : [];
-        // 多次压缩：更早的那段在前，本次新折进来的在后（时间顺序不倒）
-        preFold = { msgs: known.concat(fresh), omitted: preFold ? preFold.omitted : 0, anchor: tsOf(firstKept(list)), host: false };
+        // 多次压缩：更早的那段在前，本次新折进来的在后（时间顺序不倒，也不重复）
+        preFold = {
+          msgs: known.concat(fresh),
+          omitted: preFold ? preFold.omitted : 0,
+          anchor: tsOf(firstKept(list)),
+          host: false,
+          session: (preFold && preFold.session) || sessionFile,
+        };
         preFoldEl = null; preFoldRendered = false;
       }
-    } else if (!cc && preFold) {
-      // 当前这段没有压缩摘要 = 换了一段会话（新建/fork/切走）：上一段的前史不许跟着走
+      // aligned 且 foldCount===0：这次压缩没把 prev 里的新消息折进来，旧折叠区照旧
+    } else if (cc > 0 && preFold && !foldBelongsTo(list)) {
+      // ④ 摘要条数没变（切到另一个也已压缩的会话）：靠会话标识 + 锚点证明归属，证明不了就作废
       dropPreFold();
     }
     lastSummaryCount = cc;
@@ -541,23 +626,79 @@ export function initMessageList(deps: MessageListDeps) {
     return list[keptStartIndex(list)] || null;
   }
 
+  /** 「压缩前历史过大（>30MB），未载入」那一行（P2-1）：挂在消息流顶部（折叠区该在的位置）。
+   *  只在宿主发来 skip 原因码时出现；会话一换 / 折叠区建出来就消失。用现成的 .notice 样式，
+   *  不新增 CSS（`index.html` 不许长样式）。 */
+  function mountPreSkip() {
+    if (preSkipEl && preSkipEl.parentNode) preSkipEl.parentNode.removeChild(preSkipEl);
+    preSkipEl = null;
+    if (!preSkip) return;
+    var text = preSkip.reason === 'budget' ? String(L.preCompactionTooLarge || '') : '';
+    if (!text) return;
+    preSkipEl = el('div', 'notice', text);
+    var anchor = root.querySelector('details.pre-compact') || root.querySelector('details.compaction');
+    if (anchor && anchor.parentNode === root) root.insertBefore(preSkipEl, anchor);
+    else root.insertBefore(preSkipEl, root.firstChild);
+  }
+
   /** 刀B：宿主按需补读的压缩前历史到货（preCompact 帧）。
    *  只当数据源，不碰消息区；用时间戳锚点再截一次（同一条绝不画两遍），
-   *  同一锚点重复到货（切走又切回、宿主缓存重发）只替换不叠加。 */
-  function applyPreCompact(msgs, omitted) {
+   *  同一锚点重复到货（切走又切回、宿主缓存重发）只替换不叠加。
+   *  后两个参数是返修追加的归属凭据：`session` = 这份数据属于哪个会话文件（宿主从同一处
+   *  `currentSessionFile` 取，与 uiState 的 sessionFile 同源）；`skip` = 不建折叠区的原因码。
+   *  老宿主不带这两个字段时行为不变（session 为 null → 只靠锚点判定）。 */
+  function applyPreCompact(msgs, omitted, session, skip) {
+    var own = session ? String(session) : null;
+    // 帧带着别的会话文件 = 本视图还没换到那份会话（render 先到、state 后到）：先存着，
+    // 等 renderAll 证明 list 已是那份会话再落（不能丢：那等于把 B 的折叠区弄没）
+    if (own && sessionFile && own !== sessionFile) {
+      pendingHost = { msgs: msgs || [], omitted: omitted || 0, session: own, skip: skip ? String(skip) : null };
+      return;
+    }
+    applyHostFrame(msgs, omitted, own, skip);
+  }
+  /** 迟到的宿主帧：list 已换成本会话的之后补落（由 renderAll 在挂折叠区前调） */
+  function flushPendingHost() {
+    var ph = pendingHost;
+    if (!ph || !sessionFile || ph.session !== sessionFile) return;
+    pendingHost = null;
+    applyHostFrame(ph.msgs, ph.omitted, ph.session, ph.skip);
+  }
+  /** 真正落地一份宿主帧（归属已在调用方核过） */
+  function applyHostFrame(msgs, omitted, own, skip) {
+    // P2-1：宿主明确说「前缀超上限，建不出折叠区」→ 必须给一行可见说明。
+    // 静默不建 = 用户看不到折叠区又不知道原因，等于最初的「记录没了」困惑换个壳重演。
+    if (skip) {
+      dropPreFold();
+      preSkip = { reason: String(skip), session: own };
+      preSkipEl = null;
+      mountPreSkip();
+      return;
+    }
     if (!lastList || !countCompactionSummaries(lastList)) return;
     var anchorMsg = firstKept(lastList);
     var anchor = tsOf(anchorMsg);
     var n = foldLengthBeforeKept(msgs || [], anchor == null ? null : anchor);
     if (n <= 0) return;
     var sliced = (msgs || []).slice(0, n);
-    if (preFold && preFold.host && preFold.anchor === anchor) {
+    if (preFold && preFold.session && own && preFold.session !== own) {
+      // 同一视图换过会话：整段替换，不许把上一个会话的折叠区拼进来
+      preFold = { msgs: sliced, omitted: omitted || 0, anchor: anchor, host: true, session: own };
+    } else if (preFold && preFold.host && preFold.anchor === anchor) {
       preFold.msgs = sliced; preFold.omitted = omitted || 0;
+      if (own) preFold.session = own;
     } else {
       var known = preFold ? preFold.msgs : [];
-      preFold = { msgs: known.concat(sliced), omitted: (omitted || 0) + (preFold ? preFold.omitted : 0), anchor: anchor, host: true };
+      preFold = {
+        msgs: known.concat(sliced),
+        omitted: (omitted || 0) + (preFold ? preFold.omitted : 0),
+        anchor: anchor,
+        host: true,
+        session: own || (preFold && preFold.session) || sessionFile,
+      };
     }
     preFoldEl = null; preFoldRendered = false;
+    dropPreSkip(); // 折叠区建出来了，「过大未载入」的说明不再成立
     mountPreFold();
   }
 
@@ -570,13 +711,17 @@ export function initMessageList(deps: MessageListDeps) {
     resetToolRows(); // 工具行索引作废（重绘后 DOM 全换，见 features/toolRows.ts 的 resetToolRows）
     if (!list || !list.length) {
       dropPreFold(); // 空会话没有压缩边界，折叠区跟着作废
+      dropPreSkip(); // 「过大未载入」的说明也没有对象了
       if (welcomeHTML) { root.innerHTML = welcomeHTML; duckInto(root); pickTip(root.querySelector('#welcome')); }
       setOlSuspend(false);
       outlineRebuild(); // 空会话无锚点，轨道自动隐藏
       return;
     }
     // 折叠区先挂在顶上（在 makeCompaction 折叠块上方）——它默认收起，正文一条不落 DOM
+    // 迟到的宿主帧先落（此时 lastList 已是本会话的 list，归属已在 applyPreCompact 核过）
+    flushPendingHost();
     if (preFold) mountPreFold();
+    mountPreSkip(); // P2-1：建不出折叠区时的那行说明（跨重绘存续，会话一换就清）
     setLinkifyEnabled(false); // 老消息不 linkify，循环到最近 15 条时再打开
     var idx = indexToolResults(list);
     var results = idx.results;
@@ -698,6 +843,8 @@ export function initMessageList(deps: MessageListDeps) {
     renderAll: renderAll,
     /** 工单44 刀B：宿主按需补读的压缩前历史到货（preCompact 帧）——只当折叠区数据源 */
     applyPreCompact: applyPreCompact,
+    /** 宿主告知当前会话文件（uiState/state 的 sessionFile）——换会话即作废折叠区（P0-1 第一道闸） */
+    noteSession: noteSession,
     /** 瞬时 toast（同文去重、跨重渲重挂） */
     notice: notice,
     /** toast 周期边界（send 新回合 / render 整体替换会话时清） */

@@ -195,6 +195,9 @@ export const STRINGS: Record<Lang, Record<string, any>> = {
     preCompactionFold: "↑ 压缩前的 {n} 条 · 点击展开",
     // 超上限时更早那段没读进来（宁缺不错），脚注里说清省略了多少条
     preCompactionOmitted: "（更早的 {n} 条未载入）",
+    // P2-1（返修）：前缀超 30MB 扫描上限、整个折叠区建不出来时的那行说明——
+    // 不许静默（用户看不到折叠区又不知道原因，等于「记录没了」的困惑换个壳重演）
+    preCompactionTooLarge: "压缩前历史过大（>30MB），未载入",
     // ── 本次改动条 + QuickPick（工单七）──
     changesCount: "✦ 本轮改动 {n} 个文件",
     changesView: "查看改动",
@@ -725,6 +728,7 @@ export const STRINGS: Record<Lang, Record<string, any>> = {
     // 工单44：压缩前历史折叠区（见 zh 侧注释）
     preCompactionFold: "↑ {n} messages before compaction · click to expand",
     preCompactionOmitted: "({n} earlier messages not loaded)",
+    preCompactionTooLarge: "Earlier history too large (>30MB) \u2014 not loaded",
     // ── Changes bar + QuickPick (ticket 7) ──
     changesCount: "✦ {n} file(s) changed this run",
     changesView: "Review changes",

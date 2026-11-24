@@ -229,8 +229,10 @@ export class PiCore {
    *  （启动了 A、用户又切到 B 的会话里，A 的历史不能拿来当 B 的前史）。 */
   private fastRenderFile: string | null = null;
   /** 工单44 刀B：按需补读的压缩前历史缓存（key = 会话文件|firstKeptEntryId）。
-   *  只留最近 2 个：来回切两个已压缩会话时不重复读盘，又不让历史正文在内存里堆。 */
-  private preCompactCache = new Map<string, { messages: any[]; omitted: number }>();
+   *  只留最近 2 个：来回切两个已压缩会话时不重复读盘，又不让历史正文在内存里堆。
+   *  `skip` = 不建折叠区的原因码（P2-1）：超 30MB 也入缓存，否则每次收工重绘都会
+   *  把那份超大前缀重新读一遍 30MB（扫描本身才是成本，不看结果不行）。 */
+  private preCompactCache = new Map<string, { messages: any[]; omitted: number; skip?: "budget" }>();
   /** 正在扫的 key（防同会话重绘连发触发重叠扫描） */
   private preCompactInflight = new Set<string>();
   /** 页脚真值缓存（2026-10-19 状态栏 bug）：collectState 成功即更新；启动期（booting）的
@@ -727,7 +729,13 @@ export class PiCore {
       const key = file + "|" + cmp.firstKeptEntryId;
       const cached = this.preCompactCache.get(key);
       if (cached) {
-        this.post({ type: "preCompact", messages: this.webviewMessages(cached.messages), omitted: cached.omitted });
+        this.post({
+          type: "preCompact",
+          messages: cached.skip ? [] : this.webviewMessages(cached.messages),
+          omitted: cached.omitted,
+          sessionFile: file,
+          ...(cached.skip ? { skip: cached.skip } : {}),
+        });
         return;
       }
       if (this.preCompactInflight.has(key)) return;
@@ -738,7 +746,26 @@ export class PiCore {
           "pre-compact scan stop=" + res.stop + " msgs=" + res.messages.length +
             " omitted=" + res.omitted + " key=" + key
         );
-        // 只有读到边界才可信（撞上限/读失败 = 不知道边界在哪，宁可不折也不错标）
+        // 只有读到边界才可信（撞上限/读失败 = 不知道边界在哪，宁可不折也不错标）。
+        // P2-1（返修）：撞 30MB 上限时不许静默——user 看不到折叠区又不知道原因，
+        // 与最初的「记录没了」困惑同构。发一个带 skip 原因码的空帧，webview 在
+        // 消息流顶部给一行「压缩前历史过大（>30MB），未载入」（文案两侧 i18n）。
+        if (res.stop === "budget") {
+          this.preCompactCache.set(key, { messages: [], omitted: 0, skip: "budget" });
+          while (this.preCompactCache.size > 2) {
+            const oldest = this.preCompactCache.keys().next().value;
+            if (oldest === undefined) break;
+            this.preCompactCache.delete(oldest);
+          }
+          this.post({
+            type: "preCompact",
+            messages: [],
+            omitted: 0,
+            sessionFile: file,
+            skip: "budget",
+          });
+          return;
+        }
         if (res.stop !== "boundary" || !res.messages.length) return;
         const row = { messages: res.messages, omitted: res.omitted };
         this.preCompactCache.set(key, row);
@@ -747,7 +774,12 @@ export class PiCore {
           if (oldest === undefined) break;
           this.preCompactCache.delete(oldest);
         }
-        this.post({ type: "preCompact", messages: this.webviewMessages(res.messages), omitted: res.omitted });
+        this.post({
+          type: "preCompact",
+          messages: this.webviewMessages(res.messages),
+          omitted: res.omitted,
+          sessionFile: file,
+        });
       } finally {
         this.preCompactInflight.delete(key);
       }

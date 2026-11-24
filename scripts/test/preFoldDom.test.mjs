@@ -231,5 +231,107 @@ ok("档案里没有越过边界的消息区首条", body2.textContent.indexOf("m
 msgList.applyPreCompact(preBoundary, 0);
 ok("重复到货不叠加（仍是 5 条 + 新脚注）", foldNode().childNodes[0].textContent.indexOf("压缩前的 5 条") >= 0, foldNode().childNodes[0].textContent);
 
+// ── 返修（2026-11-24）：跨会话折叠区泄漏（验收 P0-1）四路径 + 归属凭据 + P2-1 说明 ──
+// 事故：A 压缩后切到另一个也已压缩的会话 B（摘要条数 ≤ A），A 的折叠区不清理、串进 B 顶部，
+// 展开是 A 的历史。「同会话摘要条数只增不减」这个隐含前提不成立（切会话会减/持平）。
+const countOf = (hay, needle) => String(hay).split(needle).length - 1;
+const B0 = T0 + 999999; // 会话 B 的完全独立时间轴
+const asstB = (i) => ({ role: "assistant", content: [{ type: "text", text: "bmsg#" + i }], timestamp: B0 + i * 1000 });
+const fullB = []; for (let i = 0; i < 10; i++) fullB.push(asstB(i));
+const afterB = [{ role: "compactionSummary", summary: "摘要B", tokensBefore: 1, timestamp: B0 + 20000 }, ...fullB.slice(7)];
+const headerOf = (d) => d && d.childNodes[0].textContent;
+
+// ① A 压缩后切到「也已压缩」的 B（摘要条数相等——旧代码这条完全漏了）
+msgList.renderAll([]);
+msgList.renderAll(full);
+msgList.renderAll(after);
+ok("① 前置：A 压缩后有折叠区", headerOf(foldNode()) === "↑ 压缩前的 7 条 · 点击展开", headerOf(foldNode()));
+msgList.renderAll(afterB);
+ok("① 切到也已压缩的 B：A 的折叠区不许串过来", !foldNode());
+ok("① B 顶部没有 A 的历史", rootEl.textContent.indexOf("msg#3") < 0, rootEl.textContent.slice(0, 120));
+
+// ② A 压缩后切到「未压缩」的 B
+msgList.renderAll(full);
+msgList.renderAll(after);
+ok("② 前置：A 压缩后有折叠区", !!foldNode());
+msgList.renderAll(fullB);
+ok("② 切到未压缩的 B：折叠区作废", !foldNode());
+
+// ③ 同一会话二次压缩（摘要条数增加 → 折叠区更新为最新一次的历史，不许顶掉或叠加）
+msgList.renderAll([]);
+const C = []; for (let i = 0; i < 20; i++) C.push(asst(i));
+const cAfter1 = [summary, ...C.slice(7)];
+const summary2 = { role: "compactionSummary", summary: "摘要2", tokensBefore: 1, timestamp: T0 + 40000 };
+const cAfter2 = [summary, summary2, ...C.slice(13)];
+msgList.renderAll(C);
+msgList.renderAll(cAfter1);
+ok("③ 前置：一次压缩折 7 条", (headerOf(foldNode()) || "").indexOf("压缩前的 7 条") >= 0, headerOf(foldNode()));
+msgList.renderAll(cAfter2);
+const f3 = foldNode();
+ok("③ 二次压缩后折叠区仍在（不许被顶掉）", !!f3);
+ok("③ 折叠区 = 两次压缩前史之和 14 条", headerOf(f3) === "↑ 压缩前的 14 条 · 点击展开", headerOf(f3));
+f3.open = true;
+f3.dispatch("toggle");
+const t3 = bodyOf(f3).textContent;
+ok("③ 更早那段没丢（msg#0 在）", countOf(t3, "msg#0") === 1, "msg#0 出现 " + countOf(t3, "msg#0") + " 次");
+ok("③ 第二次折进来的那段也在（msg#12 在）", countOf(t3, "msg#12") === 1, "msg#12 出现 " + countOf(t3, "msg#12") + " 次");
+ok("③ 不叠加（msg#6 只出现一次）", countOf(t3, "msg#6") === 1, "msg#6 出现 " + countOf(t3, "msg#6") + " 次");
+const b3 = bodyOf(f3);
+ok("③ 折叠区末条 = 第二次压缩点前最后一条（msg#12）", b3.childNodes[b3.childNodes.length - 1].textContent.indexOf("msg#12") >= 0, b3.childNodes[b3.childNodes.length - 1].textContent);
+
+// ④ 再切回 A（折叠区应重建或正确消失，不许残留 B 的）
+msgList.renderAll([]);
+msgList.renderAll(full);
+msgList.renderAll(after);
+msgList.noteSession("A.jsonl"); // uiState/state 告知会话文件（折叠区未带标识 → 打上，不误删）
+ok("④ 宿主告知会话文件不误删刚折好的折叠区", (headerOf(foldNode()) || "").indexOf("压缩前的 7 条") >= 0, headerOf(foldNode()));
+msgList.renderAll(after); // 同一会话的 uiState 重绘（快照带 sessionFile）：归属校验不得误伤
+ok("④ 同会话重绘后折叠区仍在", (headerOf(foldNode()) || "").indexOf("压缩前的 7 条") >= 0, headerOf(foldNode()));
+msgList.renderAll(afterB); // render(切到 B) 先到，uiState 后到
+ok("④ 切到 B：A 的折叠区立刻消失", !foldNode());
+msgList.applyPreCompact([{ role: "user", content: "b-old#1", timestamp: B0 + 1000 }], 0, "B.jsonl");
+ok("④ B 的宿主补读帧先存着（state 未到，不碰 A 的现场）", !foldNode());
+msgList.noteSession("B.jsonl");
+ok("④ 宿主确认 B 后帧已存着（未重绘前不出折叠区）", !foldNode());
+msgList.renderAll(afterB); // uiState 自带 messages → 重绘（迟到的宿主帧在这里落库）
+ok("④ B 的宿主补读建出 B 的折叠区", (headerOf(foldNode()) || "").indexOf("压缩前的 1 条") >= 0, headerOf(foldNode()));
+msgList.renderAll(afterB);
+ok("④ B 的折叠区跨重绘存续", (headerOf(foldNode()) || "").indexOf("压缩前的 1 条") >= 0, headerOf(foldNode()));
+msgList.applyPreCompact([{ role: "user", content: "a-old#x", timestamp: T0 }], 0, "A.jsonl");
+ok("④ 别的会话的 preCompact 帧被丢弃（条数不变）", (headerOf(foldNode()) || "").indexOf("压缩前的 1 条") >= 0, headerOf(foldNode()));
+msgList.noteSession("A.jsonl"); // 切回 A：state/uiState 先到（render 延后一拍）
+ok("④ 切回 A：B 的折叠区不许残留", !foldNode());
+msgList.renderAll(after);
+msgList.applyPreCompact([{ role: "user", content: "a-old#1", timestamp: T0 + 1000 }], 0, "A.jsonl");
+const f4 = foldNode();
+ok("④ A 的折叠区重建", !!f4 && (headerOf(f4) || "").indexOf("压缩前的 1 条") >= 0, headerOf(f4));
+f4.open = true;
+f4.dispatch("toggle");
+const t4 = bodyOf(f4).textContent;
+ok("④ 重建的是 A 的历史，不是 B 的", t4.indexOf("a-old#1") >= 0 && t4.indexOf("b-old#1") < 0, t4);
+
+// ⑤ 摘要条数下降（2 → 1）：同会话压缩只增不减，变少 = 换了会话
+msgList.renderAll([]);
+msgList.renderAll(C);
+msgList.renderAll(cAfter2);
+ok("⑤ 前置：二次压缩后折叠区在", !!foldNode());
+msgList.renderAll(after); // 摘要条数 2 → 1
+ok("⑤ 摘要条数下降 → 折叠区作废", !foldNode());
+
+// ⑥ P2-1：前缀 >30MB 建不出折叠区时必须给一行可见说明（不许静默）
+msgList.renderAll([]);
+msgList.renderAll(full);
+msgList.renderAll(after);
+msgList.applyPreCompact([], 0, undefined, "budget");
+ok("⑥ 建不出折叠区时给一行可见说明（不静默）", !foldNode() && rootEl.textContent.indexOf("压缩前历史过大") >= 0, rootEl.textContent.slice(0, 120));
+msgList.renderAll(after);
+ok("⑥ 说明跨重绘存续", rootEl.textContent.indexOf("压缩前历史过大") >= 0);
+msgList.noteSession("X.jsonl"); // 未绑定会话 → 打上，保留
+ok("⑥ 未绑定会话的说明保留", rootEl.textContent.indexOf("压缩前历史过大") >= 0);
+msgList.noteSession("Y.jsonl"); // 换会话 → 作废
+ok("⑥ 换会话后说明消失", rootEl.textContent.indexOf("压缩前历史过大") < 0);
+msgList.applyPreCompact([{ role: "user", content: "z#1", timestamp: T0 + 1000 }], 0, "Y.jsonl");
+ok("⑥ 折叠区建出来后说明消失", !!foldNode() && rootEl.textContent.indexOf("压缩前历史过大") < 0);
+
 console.log("\n结果：通过 " + pass + " / 失败 " + fail);
 if (fail) process.exit(1);

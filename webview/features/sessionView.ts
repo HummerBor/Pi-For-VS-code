@@ -470,6 +470,9 @@ export function initSessionView(deps: SessionViewDeps): SessionViewApi {
   var addCustomNote = msgList.addCustomNote;
   // 工单44 刀B：宿主按需补读的压缩前历史——只填折叠区，不碰消息区（分区口径在 domain/preCompaction）
   var applyPreCompact = msgList.applyPreCompact;
+  // 工单44 返修（P0-1）：宿主告知当前会话文件（uiState/state 的现成字段）——换会话即作废
+  // 上一段折叠区。不新增 render 载荷字段（render 从来不带会话标识，见 protocol.RenderMsg）。
+  var noteSession = msgList.noteSession;
   // notice / clearNotice 用函数声明（提升）转调：composer 的 deps 在本函数更早处求值，
   // 那时 var 别名还没赋值（undefined）；函数声明不受这个顺序影响
   function notice(text) { msgList.notice(text); }
@@ -550,6 +553,9 @@ export function initSessionView(deps: SessionViewDeps): SessionViewApi {
       // （webview 重载后全量重建、压缩/换会话真相推送都走这里）。每页签一棵 DOM 后
       // 「慢到的旧页签快照覆盖新页签内容」这类竞态整类消失：快照只覆盖它自己的树
       built = true;
+      // 工单44 返修：快照带的 sessionFile 是「这个视图现在属于哪份会话」的第一手凭据，
+      // 必须在排队重绘之前落（noteSession 换会话即作废折叠区，详见 messageList.ts）
+      noteSession(m.sessionFile);
       // B 刀：标记必须赶在 setBusy 之前落——uiState 分支的顺序是 setBusy → applyState，
       // 而 setBusy(false) 内部会走 renderBusyUi 的空闲分支。若等 applyState 才置 bootPending，
       // 首帧（booting=true 的第一帧）就已经把「pi 后台启动中…」擦掉了，守卫形同虚设。
@@ -577,7 +583,7 @@ export function initSessionView(deps: SessionViewDeps): SessionViewApi {
     // 工单44 刀B：压缩前历史（宿主按需流式读出来的那段）——只填折叠区数据源。
     // 不进 renderAll 的消息流、不进上下文/统计（边界①②）。放在 render 之后到达也无妨：
     // applyPreCompact 自己找压缩块插位（详见 messageList.ts 的 mountPreFold）
-    else if (m.type === 'preCompact') applyPreCompact(m.messages, m.omitted);
+    else if (m.type === 'preCompact') applyPreCompact(m.messages, m.omitted, m.sessionFile, m.skip);
     else if (m.type === 'liveSync') { renderQ.setLiveSyncPending(m.message); renderQ.scheduleRender(); } // 刀5b：续接重定基，排在 render 之后同一拍执行（顺序由 flushRender 保证）
     else if (m.type === 'queue') {
       queueN = (m.steering ? m.steering.length : 0) + (m.followUp ? m.followUp.length : 0); renderStatus();
@@ -615,7 +621,7 @@ export function initSessionView(deps: SessionViewDeps): SessionViewApi {
     else if (m.type === 'addFiles') composer.addFiles(m.files);
     else if (m.type === 'slashList') { slashCmds = m.commands || []; updateSuggest(); }
     else if (m.type === 'fileList') { workspaceFiles = m.files || []; workspaceRoot = m.root || ''; updateSuggest(); }
-    else if (m.type === 'state') { applyState(m); ctxPop.scheduleQuery(); }
+    else if (m.type === 'state') { applyState(m); noteSession(m.sessionFile); ctxPop.scheduleQuery(); }
     else if (m.type === 'ctxDetail') ctxPop.applyDetail(m);
     else if (m.type === 'banner') { banner = m.banner; renderBanner(m.banner); }
     else if (m.type === 'changesList') {

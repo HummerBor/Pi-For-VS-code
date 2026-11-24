@@ -1081,4 +1081,12 @@ export interface PreCompactMsg {
   messages: SessionMessage[];
   /** 因上限被省略的更早条数（0 = 一条没省） */
   omitted: number;
+  /** 会话文件（返修 2026-11-24 追加的归属绑定）：webview 用它证明这份折叠区属于哪个会话。
+   *  缺省 = 老宿主不带，前端退化为「prev→next 链条锚点」判定（宁缺不错）。
+   *  取值与 `uiState.sessionFile` 同源（piCore.currentSessionFile）。 */
+  sessionFile?: string;
+  /** 不建折叠区的原因码（有值时 messages 必为空）：
+   *  `budget` = 前缀超过 30MB 扫描上限（domain/jsonlPrefix.ts 的 MAX_SCAN_BYTES）。
+   *  webview 据它在消息流顶部给一行可见说明（P2-1：不许静默消失）。 */
+  skip?: "budget";
 }
