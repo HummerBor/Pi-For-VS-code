@@ -9,13 +9,12 @@
 // 哪个是市场线、哪个是测试包，光看文件名分不出；`npm run package` 每跑一次还会再加一个。
 //
 // 判据（机械可判定，不靠自觉）：**最终要剩两份** —— 新包 + 能回滚的那份。
-//   保留集 = { 仓库里版本号最大的 vsix } ∪ { 已安装目录里出现的版本对应的 vsix }
+//   保留集 = { 刚打的那个 vsix（mtime 最大）} ∪ { 已安装目录里出现的版本对应的 vsix }
 //   若保下来不足两份，再补一个**次新**（正常情况“已装版本”就是次新，这两条等价；
 //   但刚清完又没新包时收窄到只剩一份，回滚就断了——用户 2026-11-24 拍板要求“最后剩两个”）。
 //   其余 `pi-for-vscode-*.vsix` 删除。
 // 已装版本怎么认：扫各编辑器扩展目录里 `hummerbor.pi-for-vscode-<版本>` 目录名。
-// 认得一个都没有 → 保守只删「比最新更旧的」（等于只留最新，但会打警告：
-// 这时没有回滚包，明显是裸机或目录结构变了，要人看一眼）。
+// 认得一个都没有 → 打警告（裸机或目录结构变了，要人看一眼）。
 //
 // 用法：
 //   node scripts/build/clean-vsix.mjs         # 真删（package/release 打完自动调用）
@@ -42,11 +41,14 @@ function cmpVersion(a, b) {
 
 /** 仓库根的所有 vsix：文件名里的版本号即真相（vsce 用 package.json 的 version 命名） */
 function listVsix() {
+	// 按**文件时间**排，不按版本号：本地测试包号会跳号/回退（铁律 10），0.1.56 可能是老包、
+	// 0.1.50 才是刚打的。「最新构建」= mtime 最大那个，这才是用户能装的新包。
 	return fs
 		.readdirSync(repoRoot)
 		.filter((f) => f.startsWith(PREFIX) && f.endsWith(".vsix"))
 		.map((f) => ({ file: f, version: f.slice(PREFIX.length, -".vsix".length) }))
-		.sort((a, b) => cmpVersion(a.version, b.version));
+		.map((x) => ({ ...x, mtime: fs.statSync(path.join(repoRoot, x.file)).mtimeMs }))
+		.sort((a, b) => a.mtime - b.mtime || cmpVersion(a.version, b.version));
 }
 
 /** 已安装的插件版本（可能多个：编辑器升级时会短暂并存；也可能一个都没有） */
@@ -82,9 +84,12 @@ const newest = files[files.length - 1];
 const keep = new Set([newest.version]);
 for (const v of installed) keep.add(v);
 
-// 兜底：不足两份就补次新。为什么必须有这一条——「最新 + 已装」在「刚清完、还没打新包」时会重合
-// （只剩一份），下一次打包前如果出问题就没有包可退；用户口径是“最后剩下两个包”。
-if (keep.size < 2 && files.length >= 2) {
+// 兜底：**磁盘上**保下来不足两份就补次新。为什么必须有这一条——「最新 + 已装」在「刚清完、还没打新包」时
+// 会重合（只剩一份），下一次打包前如果出问题就没有包可退；用户口径是“最后剩下两个包”。
+// ⚠️ 判据必须是「保留集里**有文件**的条数」，不是 keep.size：「已装版本」可能根本没有对应 vsix
+// （装的是市场包、或早先清过），拿 keep.size 判会算成两份、实际只剩一份（2026-11-24 实测踩到）。
+const keptFileCount = () => files.filter((f) => keep.has(f.version)).length;
+if (keptFileCount() < 2 && files.length >= 2) {
 	for (let i = files.length - 2; i >= 0; i--) {
 		if (!keep.has(files[i].version)) {
 			keep.add(files[i].version);
