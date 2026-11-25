@@ -1564,18 +1564,22 @@ export class PiCore {
       }
       case "getImage": {
         // 工单45：气泡缩略图按路径取图（jsonl 里只存路径，图在宿主读盘后才到 webview）。
-        // ★ 安全白名单（硬约束，两道闸见 domain/attachDisplay.ts 的 isAllowedImagePath）：
-        //   ① 扩展名必须是图片；② 要么是 `os.tmpdir()` 下 `pi-attach-` 开头的自己落的临时文件，
-        //   要么在「宿主亲手发给 webview 的附件路径」放行集里（工单45 返修：上传菜单/资源管理器
-        //   拖入给的是真实工作区 fsPath，不在 tmp 下，不放开就永远没有缩略图）。
-        //   webview 传来的任意路径进不了放行集，所以宽窄卡在「宿主给过 webview」这一层。
+        // ★ 安全白名单（硬约束，三道闸见 domain/attachDisplay.ts 的 isAllowedImagePath）：
+        //   ① 扩展名必须是图片；② 以下三条任一成立：
+        //      (a) `os.tmpdir()` 下 `pi-attach-` 开头的自己落的临时文件；
+        //      (b) 「宿主亲手发给 webview 的附件路径」放行集（上传菜单/资源管理器拖入给的是
+        //          真实工作区 fsPath，不在 tmp 下，不放开就永远没有缩略图）；
+        //      (c) 工作区根之下（工单45 返修2）：工作区根本来就完全信任，且**不靠内存状态**，
+        //          重启后由 getCwd() 当场重判——放行集只在内存，只能供当次会话。
+        //   三条都是宿主侧信息：webview 传来的路径既进不了 vetted，也不能改 getCwd()。
         //   不解释拒因（白名单是边界，回原因=给探测者一份地图），webview 降级成胶囊
         const reqId = String(m.reqId || "");
         const raw = String(m.path || "");
         let resolved = "";
         try { resolved = raw ? path.resolve(raw) : ""; } catch { resolved = ""; }
         const tmpRoot = path.resolve(os.tmpdir());
-        if (!isAllowedImagePath(resolved, tmpRoot, this.vettedAttachPaths)) {
+        const workspaceRoot = this.caps.getCwd();
+        if (!isAllowedImagePath(resolved, tmpRoot, this.vettedAttachPaths, workspaceRoot)) {
           this.post({ type: "imageData", reqId, path: raw, ok: false });
           break;
         }

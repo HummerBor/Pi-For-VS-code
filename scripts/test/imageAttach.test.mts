@@ -66,8 +66,10 @@ checkBool("png 出现在中间不算", isImageName("png.txt"), false);
 checkBool("无扩展名", isImageName("README"), false);
 checkBool("空串", isImageName(""), false);
 
-/* ── 第 6 组：isAllowedImagePath 两道闸（工单45 返修）──
- * 闸① 扩展名必须是图片（vetted 也要过）；闸② 路径可信：tmp 下 `pi-attach-` 开头，或宿主放行集命中。
+/* ── 第 6 组：isAllowedImagePath（工单45 返修 / 返修2）──
+ * 闸① 扩展名必须是图片（vetted / 工作区都不豁免）；闸② 三条任一成立：
+ * (a) tmp 下且 basename `pi-attach-` 开头；(b) 宿主放行集命中；(c) 工作区根之下。
+ * (c) 是返修2 加的：工作区根是本来完全信任的域，不靠内存状态，重启后仍能取图。
  * 入参是**已 resolve** 的绝对路径（调用方口径，与 piCore 的 getImage 一致）。 */
 const tmpRoot = path.resolve(os.tmpdir());
 const sep = path.sep;
@@ -98,5 +100,26 @@ checkBool(
   false
 );
 checkBool("空串拒", isAllowedImagePath("", tmpRoot, new Set([""])), false);
+
+/* ── 第 7 组：闸②(c) 工作区根之下（工单45 返修2，重启后工作区图片仍出缩略图）──
+ * ⚠ 工作区判定必须比**带分隔符的前缀**：`proj2` 不能因为字符串以 `proj` 开头就算在工作区内。 */
+const projRoot = path.resolve("D:/work/proj");
+const proj2Img = path.resolve("D:/work/proj2/shot.png");
+const inWsImg = path.resolve("D:/work/proj/sub/shot.png");
+const inWsMd = path.resolve("D:/work/proj/notes.md");
+
+checkBool("工作区内图片未 vetted 放行", isAllowedImagePath(wsImg, tmpRoot, NONE, projRoot), true);
+checkBool("工作区子目录图片未 vetted 放行", isAllowedImagePath(inWsImg, tmpRoot, NONE, projRoot), true);
+checkBool("工作区外图片未 vetted 拒", isAllowedImagePath(path.resolve("D:/work/other/shot.png"), tmpRoot, NONE, projRoot), false);
+// 前缀陷阱：`D:\work\proj2` 以 `D:\work\proj` 开头，但不是它的子目录
+checkBool("前缀陷阱 proj2 不算工作区内", isAllowedImagePath(proj2Img, tmpRoot, NONE, projRoot), false);
+checkBool("工作区内 .md 拒（闸① 不豁免工作区）", isAllowedImagePath(inWsMd, tmpRoot, NONE, projRoot), false);
+checkBool("工作区根本身带尾分隔符仍命中", isAllowedImagePath(wsImg, tmpRoot, NONE, projRoot + sep), true);
+
+/* ── 第 8 组：`workspaceRoot` 为空（旧行为回归，只增不减）── */
+checkBool("workspaceRoot 空串：tmp 图仍放行", isAllowedImagePath(tmpImg, tmpRoot, NONE, ""), true);
+checkBool("workspaceRoot 空串：vetted 仍放行", isAllowedImagePath(wsImg, tmpRoot, wsImgVetted, ""), true);
+checkBool("workspaceRoot 空串：未 vetted 工作区图拒（= 旧行为）", isAllowedImagePath(wsImg, tmpRoot, NONE, ""), false);
+checkBool("workspaceRoot undefined：未 vetted 工作区图拒（= 旧行为）", isAllowedImagePath(wsImg, tmpRoot, NONE), false);
 
 console.log(`imageAttach 口径用例：${passed}/${passed} 全过 ✅`);

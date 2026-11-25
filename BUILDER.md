@@ -309,3 +309,16 @@
 - **⚠️ 新增遗留（需总监知悉）**：放行集只在内存、重启即空 → 重启后上传菜单选的图片仍降级成胶囊
   （粘贴/OS 拖入不受影响，落 tmp 走闸②(a)）；补法属新单，两条路都要拍板（会话加载时登记 user 消息里
   的图片路径 / 只放行「当前工作区根之下」的图片路径）。
+
+### 工单45 返修2（2026-11-25，裁决：白名单增闸②(c)「工作区根之下」）✅ 已修
+
+- **改动面（严格 3 个文件）**：`attachDisplay.isAllowedImagePath` 加第 4 参 `workspaceRoot?`，闸② 改
+  「tmp `pi-attach-*` / vetted / 工作区根之下」三条并集（闸① 扩展名对三条一律不豁免；`underRoot` 比
+  **带分隔符**的前缀，`proj2` 不算在 `proj` 内） / `piCore.getImage` 调用处传 `this.caps.getCwd()`
+  （读盘/4MB/缓存一字未动） / `test:attach` 32→**42 例**（只增不减）+ 探针增工作区分支（23 例）。未动
+  `panel.ts` / `messageList.ts` / `composer.ts` / `protocol.ts`。
+- **验证**：`npm run compile` EXIT=0；`test:attach` 42/42、`test:html` OK、`test:changespage` 10 passed；
+  探针 ALLOW 8 / DENY 15（`proj` vs `proj2` 陷阱、区内 `.md`、区外图、`workspaceRoot` 空串=旧行为全部钉死）。
+- **真机项②改判**：重开会话仍出缩略图——粘贴/OS 拖入 + **上传菜单选的工作区内图片**两类成立。
+- **残留（可接受，无需拍板，写明即可）**：**工作区之外**的图片（如桌面截图经上传菜单选的）在重启后仍
+  只有胶囊，当次会话内正常。详见 `.pi/reports/REPORT-t45.md` 第十节。
