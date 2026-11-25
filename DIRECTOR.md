@@ -39,6 +39,60 @@
 
 > 历史：工单33 判死、工单32 收单存查（两单全文均已迁 归档.md）。
 
+### 工单45 图片附件改「落临时文件 + 正文路径」，气泡缩略图走按路径取图（2026-11-25 签发）
+
+**背景（用户逐条拍板）**
+图片当前走 `prompt.images[]`（base64）：jsonl 存 base64（磁盘 1.33 倍）、图像块常驻上下文（每轮重复付图像 token，压缩后模型再也看不到）、且与 pi CLI 不一致。pi CLI 的做法是「剪贴板图写 `os.tmpdir()/pi-clipboard-<uuid>.ext`，把**路径字符串**插进正文」（实证 `node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/interactive-mode.js:2551-2587`）。pi 的 read 工具原生支持看图并自动 resize（`dist/core/tools/read.js:53`、`dist/core/agent-session.js:2982-2993`）。
+
+裁决（2026-11-25）：
+1. 图片与文件附件统一——落临时文件 + 正文写绝对路径；**发给模型的与 pi 本身一致 = 路径，不带 images[]**
+2. **jsonl 里保存图片路径**；老会话已有的 base64 原样保留（不迁移、不清理、渲染照旧）
+3. **气泡仍要缩略图** → 新增「按路径取图」通道（宿主读盘回 data URI；`webview/index.html:5` 的 `img-src data:` 已允许，**不改 HTML/CSP**）
+4. **输入框 token 保持 `@全名`**（发送瞬间才换路径，机制已存在：`composer.ts` 的 `resolveTokens`）
+5. 名字显示规则：超 20 字 → 头 10 + `…` + 尾 9（扩展名必保）
+
+**三处查（结论，勿重查）**
+- pi 公开 API：`session.prompt(text, opts.images)` 仍支持 ImageContent（`piClient.ts` 现状在用）；我们只是**不再使用**它，不删参数
+- pi TUI 行为：剪贴板图落临时文件 + 正文路径（上引 interactive-mode.js）
+- 壳自研：缩略图不需要图像库——宿主 `fs.readFileSync` 回 data URI，缩略由 `.ap-thumb` 的 CSS 高度 26px 控制（`webview/style.css:1515`）
+
+**范围（P0，按序）**
+1. `webview/features/composer.ts`
+   - `handleFiles`：删图片专用分支（FileReader → `Image` probe → `pushImage`）；图片与非图片统一走三级兜底（`f.path` → `attachUri` → `attachFile` 字节通道）
+   - 删 `pushImage` / `hasImg` / `addImages` / `imgSeq` 及 `attaches[kind:'image']` 语义；`resolveTokens` 删图片分支，不再产出 `images`
+   - `send()`：`prompt` 不带 `images`；空正文时不再用 `L.seeImage` 兜底（路径已在正文里）
+   - 头注释「图片走 images[] base64，是插件比 TUI 多出来的能力」的旧口径必须改写
+2. `src/vscode/panel.ts` `pickLocalFiles`：图片**不再 `readFileSync` 转 base64**，与非图片一样 `path` 进 `addFiles`（图片不限量、非图片保留 5 个上限的现有规则）
+3. `src/core/piCore.ts`
+   - prompt case 不透传 `images`；`sendPromptCore` 删 `opts.images`，`queued.push`/`post` 的 `imageCount` 恒 0（字段保留）；`client.prompt(text, …)` 不再给第三参
+   - 新增 `getImage` 处理：收 `{type:'getImage', path, reqId}` → **安全白名单**（`path.resolve` 后必须落在 `os.tmpdir()` 之下且 basename 以 `pi-attach-` 开头，否则拒）→ `fs.readFileSync` → >4MB 或失败回 `{ok:false}` → 成功回 `{type:'imageData', reqId, path, dataUri}`
+   - 缓存 `Map<path, dataUri>`，上限 30 条 FIFO（整页重绘会重复请求，必须缓存）
+4. `src/core/protocol.ts`：文末追加 `GetImageMsg` / `ImageDataMsg`；`PromptMsg.images`、`AddImagesMsg`、`UserMsg.images` 加 `@deprecated 工单45`（**字段不删**）
+5. `webview/features/messageList.ts`
+   - 新建 `src/domain/attachDisplay.ts` 纯函数（进 tsc、可单测）：`isImageName(name)`、`shortenName(name)`（>20 → `slice(0,10)+'…'+slice(-9)`）
+   - `renderUserText`：`@名` 且是图片 → 占位 `<span class="ap-thumb" data-path="…">`；否则 `@shortenName(名)` 胶囊。**老 `[图片N]` / `[xxx.png]` token 渲染逻辑一律保留**（老会话靠它）
+   - `fillThumbSlots` 两路源：`data-ix`（老 base64 原样）与 `data-path`（发 `getImage` → `imageData` 回填，同一 path 只请求一次）；点击老路 `openImage`、新路 `vpost({type:'openPath', path})`
+   - hover 大图两路都要能用：把「取 data URI」抽成统一 getter，别复制两份
+6. `webview/features/sessionView.ts`：删 `addImages` 分发（消息类型在 protocol 保留）
+7. `scripts/test/imageAttach.test.mts` + `package.json` 加 `test:attach`：`shortenName` 边界（20 不截、21 截成 10+…+9、扩展名保留、长度按 UTF-16 口径写死）、`isImageName` 大小写与 `.jpeg/.webp/.bmp`
+
+**边界（不许顺手做）**
+- 不改 `attachFile` 的 md5 去重、不改 `safeName`（空格不换 `_`，另立单）
+- 不迁移/不清理老会话 jsonl，不动 `imgsOf` 老路
+- 不改 CSP / `webview/index.html`
+- 不动 `piClient.prompt` 的 `images` 参数（pi 原生接口）
+- 不做临时文件清理策略（独立话题）
+- 不新增 CSS 类（沿用 `.ap-thumb`）；不改 hover 浮层观感
+- 提交用 `git commit -- <显式路径>`，禁 `git add -A`（工作区可能有并行会话改动）
+
+**验证**
+- `npm run compile` 全绿（typecheck:webview + vite + tsc）
+- 回归 `test:html` / `test:prefolddom` / `test:changespage` / `test:detail` / `test:attach` 全绿，无回退
+- grep 守卫：`composer.ts` 里 `pushImage|hasImg` 零命中；`prompt` 构造处无 `images:`
+- 真机项（写进 REPORT 交用户）：① 粘贴图 → `@名` 胶囊 → 发送后气泡出缩略图 → 模型 `read` 能看图 ② 重开会话仍出缩略图 ③ jsonl 里 text 是路径、无 base64 ④ 上传菜单选图同 ① ⑤ 老会话（带 base64）重开缩略图不变
+
+**交接**：报告写 `.pi/reports/REPORT-t45.md`，单笔 commit，改动面与工单范围一一对应。
+
 ## 攒包小刀（随下一版，可与任意工单顺带，不许混笔）
 
 > 2026-11-19 攒包：① `slim-subagent-frames.mjs` 干跑默认扫 4.1GB 真实会话根，无进度提示会像卡死 → 加一行进度（已扫 N/M）；
