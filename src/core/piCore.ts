@@ -350,6 +350,10 @@ export class PiCore {
   /** 字节通道附件：内容 md5 → 已落盘临时路径。同一内容复用同一路径，
    *  路径层去重天然成立（含 webview 按名判重覆盖不到的「a(1).txt」改名场景） */
   private byteAttachCache = new Map<string, string>();
+  /** 工单45：气泡缩略图的「按路径取图」缓存（绝对路径 → data URI）。
+   *  为什么必须缓存：整页重绘（uiState 快照/切历史）会把同一条气泡的缩略图重画一遍，
+   *  每次重绘都读一次盘 = 白白把几 MB 图片 reinject 进 webview。上限 30 条 FIFO。 */
+  private imageDataCache = new Map<string, string>();
   /** 工单七 run 边界回调：核心只产中性事件，adapter 拿它做 git 快照/比对。
    *  可为 null（宿主未接时收集照常、事件丢弃） */
   onRunStart: (() => void) | null = null;
@@ -1163,7 +1167,7 @@ export class PiCore {
           this.post({ type: "notice", text: tuiOnly[firstTok] });
           break;
         }
-        this.dbg("prompt: images=" + (m.images ? m.images.length : 0) + " textLen=" + String(m.text || "").length + " busy=" + this.busy);
+        this.dbg("prompt: textLen=" + String(m.text || "").length + " busy=" + this.busy);
         let text = m.text;
         const codeInfo = m.attachCode && this.codeCtx ? this.codeCtx.name + " " + this.codeCtx.range : undefined;
         // 文件附件不再有独立头部块（2026-11-19 用户裁决）：输入框里就插在正文中的 token 已在
@@ -1174,13 +1178,16 @@ export class PiCore {
           text = "--- 代码上下文: " + c.rel + " (" + c.range + ") ---\n" + c.text + "\n--- 代码上下文结束 ---\n\n" + text;
         }
         // 气泡显示实际发送的内容：**优先用 webview 给的原文**（带附件 token），否则会甩一条
-        // `C:\...\Temp\pi-attach-<时间戳>-xxx.md` 给用户看；纯代码附带/纯图片时再退到占位语
+        // `C:\...\Temp\pi-attach-<时间戳>-xxx.md` 给用户看；只有代码上下文附带时再退到占位语
+        // 工单45（2026-11-25）：图片不再是 images[] base64，而是正文里的一条临时文件路径
+        //（与 pi CLI 的剪贴板粘贴同形）；m.images 可能被旧客户端带上来，一律丢弃不透传。
+        // 这样 jsonl 只存路径、图像块不再常驻上下文，模型要看图自己 read（pi 原生支持）。
         const shown = typeof m.displayText === "string" && m.displayText ? m.displayText : m.text;
-        const displayText = shown || (codeInfo ? this.L.seeCode : m.images?.length ? this.L.seeImage : shown);
+        const displayText = shown || (codeInfo ? this.L.seeCode : shown);
         // 工单十六：发送核心抽成 sendPromptCore（乐观 busy/4s 兜底/steer 自愈/自动命名全套语义），
         // 本 case 只留斜杠拦截与附件组装——取回重排队（retrieveQueued）的 idle 首项复用同一链路。
         // titleText（自动命名）也给原文：用路径当会话名毫无意义
-        await this.sendPromptCore(text, displayText, shown, { images: m.images, codeInfo, attachNames: m.attachNames });
+        await this.sendPromptCore(text, displayText, shown, { codeInfo, attachNames: m.attachNames, attachPaths: m.attachPaths });
         break;
       }
       case "abort":
@@ -1516,6 +1523,49 @@ export class PiCore {
         }
         break;
       }
+      case "getImage": {
+        // 工单45：气泡缩略图按路径取图（jsonl 里只存路径，图在宿主读盘后才到 webview）。
+        // ★ 安全白名单（硬约束）：只读 `os.tmpdir()` 下、basename 以 `pi-attach-` 开头的文件。
+        //   没有它，webview 侧任何一段脚本都能要求宿主把任意路径的文件读成 data URI 再取回。
+        //   不解释拒因（白名单是边界，回原因=给探测者一份地图），webview 降级成胶囊
+        const reqId = String(m.reqId || "");
+        const raw = String(m.path || "");
+        let resolved = "";
+        try { resolved = raw ? path.resolve(raw) : ""; } catch { resolved = ""; }
+        const tmpRoot = path.resolve(os.tmpdir());
+        const inTmp = !!resolved && resolved.startsWith(tmpRoot + path.sep);
+        const base = resolved ? path.basename(resolved) : "";
+        if (!inTmp || !base.startsWith("pi-attach-")) {
+          this.post({ type: "imageData", reqId, path: raw, ok: false });
+          break;
+        }
+        const hit = this.imageDataCache.get(resolved);
+        if (hit) { this.post({ type: "imageData", reqId, path: raw, dataUri: hit }); break; }
+        try {
+          const st = fs.statSync(resolved);
+          // >4MB 不取：缩略图用不着原图那么大，大文件读成 base64 只会把消息通道堵住
+          if (!st.isFile() || st.size > 4 * 1024 * 1024) {
+            this.post({ type: "imageData", reqId, path: raw, ok: false });
+            break;
+          }
+          const buf = fs.readFileSync(resolved);
+          const MIME_BY_EXT: Record<string, string> = {
+            ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+            ".gif": "image/gif", ".webp": "image/webp", ".bmp": "image/bmp",
+          };
+          const mime = MIME_BY_EXT[path.extname(resolved).toLowerCase()] || "image/png";
+          const dataUri = "data:" + mime + ";base64," + buf.toString("base64");
+          this.imageDataCache.set(resolved, dataUri);
+          if (this.imageDataCache.size > 30) {
+            const first = this.imageDataCache.keys().next().value;
+            if (first !== undefined) this.imageDataCache.delete(first);
+          }
+          this.post({ type: "imageData", reqId, path: raw, dataUri });
+        } catch {
+          this.post({ type: "imageData", reqId, path: raw, ok: false });
+        }
+        break;
+      }
       case "getFiles":
         await this.sendWorkspaceFiles();
         break;
@@ -1594,17 +1644,20 @@ export class PiCore {
    *  乐观 busy → 气泡/排队镜像 → 4s pendingPrompt 兜底 → 发送 + steer 自愈 → 自动命名。
    *  取回重排队（retrieveQueued）的 idle 首项复用这里，保证 streamingBehavior/兜底/自愈
    *  语义全插件只有一份。titleText：自动命名用的文本（原 prompt case 的 m.text——
-   *  不复用 displayText 是为保留「纯图片/纯代码占位语不参与命名」的原行为） */
+   *  不复用 displayText 是为保留「纯代码上下文占位语不参与命名」的原行为）
+   *
+   *  工单45：图片不再走 `images[]` base64（路径已在正文里，`client.prompt` 只给文本）。
+   *  `imageCount` 字段保留但恒 0——排队条/气泡的 dom 渲染还在引用它，删字段是另一件事。 */
   private async sendPromptCore(
     text: string,
     displayText: string,
     titleText: string,
-    opts?: { images?: { data: string; mimeType: string }[]; fileCount?: number; codeInfo?: string; attachNames?: string[] }
+    opts?: { fileCount?: number; codeInfo?: string; attachNames?: string[]; attachPaths?: { name: string; path: string }[] }
   ): Promise<void> {
     const client = this.ensureClient();
-    const images = opts?.images;
     const codeInfo = opts?.codeInfo;
     const attachNames = opts?.attachNames;
+    const attachPaths = opts?.attachPaths;
     // 乐观反馈：立刻显示工作状态，不等 agent_start 事件（省掉 1~2s 的无反馈空窗）
     const wasBusy = this.busy;
     // 刀6：乐观置位由下方 pendingPrompt 承担（isStreaming 尚未翻转的空窗），不再写镜像
@@ -1624,12 +1677,13 @@ export class PiCore {
       queuedQid = qid; // 工单十八补刀：失败回滚要定位本条（乐观入队 pi 侧可能没收到）
       // kind 记账（工单十六）：插件链路插队一律走 streamingBehavior:"steer"（见下方 client.prompt），
       // 归属发送时即知，不靠 queue_update 对账猜
-      this.queued.push({ qid, sentText: text, text: displayText, imageCount: images?.length ?? 0, codeInfo, kind: "steer" });
-      this.post({ type: "queuedAdd", qid, text: displayText, imageCount: images?.length ?? 0, fileCount: opts?.fileCount ?? 0, codeInfo });
+      this.queued.push({ qid, sentText: text, text: displayText, imageCount: 0, codeInfo, kind: "steer" });
+      this.post({ type: "queuedAdd", qid, text: displayText, imageCount: 0, fileCount: opts?.fileCount ?? 0, codeInfo });
     } else {
-      // 工单31：乐观回显透传原图（webview→宿主同回合二次传递，本地 postMessage 非网络通道），
-      // 气泡直接画缩略图不再只有数字；agent_settled 后整页 render 重绘覆盖，两路视觉一致
-      this.post({ type: "user", text: displayText, imageCount: images?.length ?? 0, fileCount: opts?.fileCount ?? 0, codeInfo, images, attachNames });
+      // 工单31：乐观回显（webview→宿主同回合二次传递，本地 postMessage 非网络通道）。
+      // 工单45：不再传 base64（images），改传图片附件的 名字→路径（attachPaths）——
+      // 气泡当场就能发 getImage 画缩略图；agent_settled 后的整页重绘走正文里的路径，两路一致
+      this.post({ type: "user", text: displayText, imageCount: 0, fileCount: opts?.fileCount ?? 0, codeInfo, attachNames, attachPaths });
     }
     let steered = false;
     // 4s 兜底必须在 await 之前武装：agent_start 事件可能比 prompt 的 RPC 响应先到
@@ -1658,7 +1712,7 @@ export class PiCore {
     }
     try {
       try {
-        await client.prompt(text, wasBusy, images);
+        await client.prompt(text, wasBusy);
       } catch (e: any) {
         // busy 标志与 pi 真实状态错位时（如 agent_start 晚于 4s 兜底，busy 已被清），
         // pi 会拒收不带 streamingBehavior 的 prompt → 自动转 steer 重发，消息照常排队
@@ -1684,7 +1738,7 @@ export class PiCore {
             return;
           }
         } catch { /* 对账失败按原路径重发（宁可信没入，双条总比丟条好——丢条消息真没了） */ }
-        await client.prompt(text, true, images);
+        await client.prompt(text, true);
       }
       // 新会话首条真实文字消息 → 自动命名会话（CC 风格，历史列表/头部都能显示标题）
       if (!wasBusy && titleText) void this.autoTitleSession(titleText);
@@ -3159,6 +3213,9 @@ const GATE_PASS_TYPES = new Set<string>([
   // 工单44 刀B：压缩前历史是「另一次读盘的结果」，与 uiState 快照无顺序依赖（不是帧流），
   // 被闸门扣住就直接丢了（闸门只标重跑 uiState，不重放其余帧）——补读就白读了
   "preCompact",
+  // 工单45：按路径取图是「请求-应答」，没有顺序依赖；被闸口扣住就直接丢失（闸门不重放
+  // 其余帧）→ 气泡缩略图永久空白
+  "imageData",
 ]);
 
 /** 从消息 content 里抽纯文本（核心与 adapter 共用；adapter 的会话预览读取也用它） */

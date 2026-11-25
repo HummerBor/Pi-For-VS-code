@@ -24,6 +24,8 @@
  * 逐字核对见 reports/REPORT-t41.md。
  */
 import { toolDetail } from "../../src/domain/toolDetail";
+// 工单45：图片附件名判定 + 名字缩写（20 字规则）。与宿主上传菜单共用同一份（domain）。
+import { isImageName, shortenName } from "../../src/domain/attachDisplay";
 import { isEditRetryable } from "../../src/domain/errorClass"; // 余额/配额/鉴权类错误不给「修改后重试」入口
 // 工单43：`role:"custom"` 消息的挑选口径（display 语义/黑名单/文本拼接）在 domain 层，
 // 与宿主侧 piCore.webviewMessages 同一份——两边各写一分必对不上（同 R8 总闸的教训）
@@ -117,11 +119,21 @@ export function initMessageList(deps: MessageListDeps) {
   // 只作用于用户气泡；**助手/工具输出一律不碰**（那里改字等于篡改模型结果）。
   // 匹配口径锁死在我们自己造的名字上（pi-attach-<纯数字>-），用户的文件不可能长这样；
   // 分段替换：路径里带空格时前两段接不上，最后一段只剩裸名兑底，宁可少缩也不吞正文。
-  function shortenAttachPaths(s: string, names: string[]): string {
+  function shortenAttachPaths(s: string, names: string[], pathsOf?: Record<string, string[]>): string {
+    // 工单45：除了名字，还要把**完整路径**留下来——图片气泡要按路径取图（host getImage），
+    // 只留名字凑不出图。匹配到的整个 m 就是绝对路径（三段正则的 m 都是全路径）。
+    // 按名字存**列表**而不是单个路径：两枚同名不同目录的文件是合法的（下面的 marks 也按出现
+    // 顺序认领），存单个会让重开后第二枚图错显第一枚的内容
+    function keep(n: string, m: string) {
+      if (names.indexOf(n) < 0) names.push(n);
+      if (!pathsOf) return;
+      var list = pathsOf[n] || (pathsOf[n] = []);
+      if (list.indexOf(m) < 0) list.push(m);
+    }
     var out = String(s || '')
-      .replace(/[A-Za-z]:\\[^\s"'<>|]*?pi-attach-\d+-([^\s"'<>|]+)/g, function (m, n) { if (names.indexOf(n) < 0) names.push(n); return '@' + n; })
-      .replace(/\/[^\s"'<>|]*?pi-attach-\d+-([^\s"'<>|]+)/g, function (m, n) { if (names.indexOf(n) < 0) names.push(n); return '@' + n; })
-      .replace(/pi-attach-\d+-([^\s"'<>|]+)/g, function (m, n) { if (names.indexOf(n) < 0) names.push(n); return '@' + n; });
+      .replace(/[A-Za-z]:\\[^\s"'<>|]*?pi-attach-\d+-([^\s"'<>|]+)/g, function (m, n) { keep(n, m); return '@' + n; })
+      .replace(/\/[^\s"'<>|]*?pi-attach-\d+-([^\s"'<>|]+)/g, function (m, n) { keep(n, m); return '@' + n; })
+      .replace(/pi-attach-\d+-([^\s"'<>|]+)/g, function (m, n) { keep(n, m); return '@' + n; });
     // 工作区内的绝对路径（@ 选中的文件发送后就是绝对路径）→ 也缩成 `@文件名`：
     // 不缩的话「刚发出是胶囊、重开会话变成一长串 C:\...\src\a.ts」又是一种不一致。
     // 只动工作区根下面的路径，用户帖的外部路径原样保留。根为空（还没收到 fileList）就不缩
@@ -131,30 +143,50 @@ export function initMessageList(deps: MessageListDeps) {
       // escRe 转成 `\\`，再换成分隔符类就成了匹配两个分隔符，永远匹配不上——探针实测）
       var rootRe = escRe(root.replace(/[\\/]+/g, '/')).replace(/\//g, '[\\\\/]');
       var re = new RegExp(rootRe + '[\\\\/](?:[^\\s"\'<>|]*[\\\\/])?([^\\s"\'<>|\\\\/]+)', 'g');
-      out = out.replace(re, function (m, n) { if (names.indexOf(n) < 0) names.push(n); return '@' + n; });
+      out = out.replace(re, function (m, n) { keep(n, m); return '@' + n; });
     }
     return out;
   }
-  // 气泡正文里的附件 token 就地渲染（2026-11-19 用户要求「气泡里也按输入框那种顺序、
-  // 图片换成缩略图」）：
-  //   `@文件名`  → 胶囊（只给 shortenAttachPaths 缩出来的那几个包，用户手打的 @xxx 不碰）
-  //   `[图片N]`  → 原位一张缩略图（占位 span 先画，内外两层：缩略图由 addUser 后处理填）
-  // 图片按**出现顺序**依次认领 images[]，不信 token 里的编号——用户删过前一张图时编号会
-  // 留空档，顺序才是真相。认领过的在图尾标 used，剩下的图（旧会话/别处发来的无 token 图）
-  // 仍旧模式画在泡底，一个都不丢。
-  function renderUserText(text: string, images: any[], used: boolean[], extraNames?: string[]): string {
+  /** 气泡正文里的附件 token 就地渲染（2026-11-19 用户要求「气泡里也按输入框那种顺序、
+   *  图片换成缩略图」）：
+   *    `@文件名`      → 胶囊（只给 shortenAttachPaths 缩出来的那几个包，用户手打的 @xxx 不碰）；
+   *                     工单45 起名字超 20 字中段省略（头 10 + … + 尾 9），全名进 title
+   *    `@图片名`      → 原位缩略图占位（工单45：jsonl 里存的是路径，图要按路径向宿主取）
+   *    `[图片N]`      → 老路：原位缩略图（base64 在 images[] 里，data-ix 认领）
+   *  旧会话（jsonl 里是 base64）一律走老路，不迁移、不改写。
+   *  图片按**出现顺序**依次认领 images[]，不信 token 里的编号——用户删过前一张图时编号会
+   *  留空档，顺序才是真相。认领过的在图尾标 used，剩下的图（旧会话/别处发来的无 token 图）
+   *  仍旧模式画在泡底，一个都不丢。 */
+  function renderUserText(text: string, images: any[], used: boolean[], extraNames?: string[], extraPaths?: any[]): string {
     var names: string[] = [];
-    var plain = shortenAttachPaths(text, names);
-    // 当场发送的那一条：文件附件名由发送方直接告知（displayText 里的 `@名字` 与用户
+    var pathsOf: Record<string, string[]> = {}; // 图片名 → 路径列表（按出现顺序认领）
+    var plain = shortenAttachPaths(text, names, pathsOf);
+    // 当场发送的那一条：附件名由发送方直接告知（displayText 里的 `@名字` 与用户
     // 手打的 @ 提示无法区分，不能靠正则猜）；从 jsonl 重建时没有这份名单，靠路径反推
     if (extraNames) for (var e = 0; e < extraNames.length; e++) { var nm = String(extraNames[e] || ''); if (nm && names.indexOf(nm) < 0 && plain.indexOf('@' + nm) !== -1) names.push(nm); }
+    // 发送瞬间的 prompt 正文是 `@名`（路径在 text 里而不在 displayText 里），名字→路径只能靠
+    // 发送方另给（attachPaths）；重开会话没有它，但那时正文里就是完整路径，上面已反推出来
+    if (extraPaths) for (var q2 = 0; q2 < extraPaths.length; q2++) {
+      var ep = extraPaths[q2]; if (!ep || !ep.name) continue;
+      var pl = pathsOf[ep.name] || (pathsOf[ep.name] = []);
+      if (pl.indexOf(String(ep.path || '')) < 0) pl.push(String(ep.path || ''));
+    }
     var marks: any[] = [];
     for (var i = 0; i < names.length; i++) {
-      var tok = '@' + names[i], from = 0, ix;
-      while ((ix = plain.indexOf(tok, from)) !== -1) { marks.push({ start: ix, end: ix + tok.length, kind: 'file', tok: tok }); from = ix + tok.length; }
+      var nm2 = names[i], tok = '@' + nm2, from = 0, ix, occ = 0;
+      var plist = pathsOf[nm2] || [];
+      // 图片名 + 已知路径 → 缩略图占位（按路径取图，同名多次出现按序认领）；
+      // 路径不知道（无法取图）或非图片 → 胶囊。不用「是图片就必给占位」：拿不到路径的占位
+      // 只能是个空灰方块，不如保留名字
+      var isImg = isImageName(nm2) && plist.length > 0;
+      while ((ix = plain.indexOf(tok, from)) !== -1) {
+        var pth = isImg ? String(plist[Math.min(occ, plist.length - 1)] || '') : '';
+        marks.push({ start: ix, end: ix + tok.length, kind: pth ? 'imgpath' : 'file', tok: tok, name: nm2, path: pth });
+        from = ix + tok.length; occ++;
+      }
     }
     var tpl = String(L.imgToken || '[图片{n}]').split('{n}');
-    // 图片 token 两种形态：带文件名的 `[截图.png]`（新）与 i18n 兑底 `[图片1]`（无名字的图）。
+    // 老路图片 token 两种形态：带文件名的 `[截图.png]` 与 i18n 兑底 `[图片1]`。
     // 带名字的那种靠图片扩展名认（名字过长中段省略时扩展名仍在末尾），不靠 `[]` 乱猜
     var pat = escRe(tpl[0]) + '\\d+' + escRe(tpl[1] || '') + '|\\[[^\\[\\]\\n]{0,60}?\\.(?:png|jpe?g|gif|webp|bmp)\\]';
     var re = new RegExp(pat, 'gi');
@@ -166,8 +198,12 @@ export function initMessageList(deps: MessageListDeps) {
       var mk = marks[k];
       if (mk.start < pos) continue; // 重叠（同名夹同名）：前面的先认领
       html += esc(plain.slice(pos, mk.start));
-      if (mk.kind === 'file') { html += '<span class="ap-pill">' + esc(mk.tok) + '</span>'; }
-      else {
+      if (mk.kind === 'file') {
+        html += '<span class="ap-pill" title="' + attr('@' + mk.name) + '">' + esc('@' + shortenName(mk.name)) + '</span>';
+      } else if (mk.kind === 'imgpath') {
+        // 占位先空着：缩略图到货才出图（缩略图可用时不显文件名）；取不到就降级成胶囊（degradeThumb）
+        html += '<span class="ap-thumb" data-path="' + attr(mk.path) + '" data-name="' + attr(mk.name) + '" title="' + attr('@' + mk.name) + '"></span>';
+      } else {
         while (imgIx < images.length && used[imgIx]) imgIx++;
         if (imgIx < images.length && images[imgIx]) {
           html += '<span class="ap-thumb" data-ix="' + imgIx + '"></span>';
@@ -183,20 +219,102 @@ export function initMessageList(deps: MessageListDeps) {
     return html;
   }
   function escRe(s: string): string { return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
-  // 缩略图占位 span → 真实 <img>（点击开原图，交宿主写临时文件走 VS Code 内置预览器）
+  /** 属性值转义：deps.esc 只管 &<>，不管引号（main.ts 的 esc 同上）——路径里带 `'` 会把属性撑破 */
+  function attr(s: any): string {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+      return c === '&' ? '&amp;' : c === '<' ? '&lt;' : c === '>' ? '&gt;' : c === '"' ? '&quot;' : '&#39;';
+    });
+  }
+  // ── 工单45：缩略图两路源（老 base64 / 新按路径取图）──
+  // imgCache：path → data URI（**上限 30 条 FIFO**）。整页重绘会把同一条气泡的缩略图重画
+  // 一遍，没缓存就是每次重绘都向宿主要一次（图反复过 IPC）；但也不能无限长——一张图
+  // base64 常常 1MB 级，一个长会话几十张图会把 webview 内存吃满。
+  // imgWait：同一 path 在途时的其他占位 span（一起回填）；
+  // imgFail：取不到的 path（宿主拒/超 4MB）——不记下来就会“降级→重绘→再请求”无限循环
+  var imgCache = new Map<string, string>();
+  var imgWait: Record<string, any[]> = {};
+  var imgFail: Record<string, number> = {};
+  var IMG_CACHE_MAX = 30;
+  /** 缩略图取 data URI 的统一口（两路源）：点击开原图与 hover 大图共用，不复制两份 */
+  function dataUriOf(imgLike: any): string {
+    if (!imgLike) return '';
+    if (imgLike.dataUri) return String(imgLike.dataUri);
+    if (imgLike.data) return 'data:' + (imgLike.mimeType || 'image/png') + ';base64,' + imgLike.data;
+    if (imgLike.path && imgCache.has(imgLike.path)) return String(imgCache.get(imgLike.path));
+    return '';
+  }
+  /** 气泡高度重测（图片异步加载完成前量出的 _fullH 不含图高 → 钉住折叠判定失准，工单28 口径） */
+  function remeasure(b: any) {
+    if (!b) return;
+    requestAnimationFrame(function () { b._fullH = b.scrollHeight; updateStickyChip(b); });
+  }
+  /** 占位 span → 真 <img>（点击开原图：老路交宿主写临时文件、新路直接 openPath） */
+  function mountThumb(b: HTMLElement, slot: HTMLElement, imgLike: any) {
+    var uri = dataUriOf(imgLike);
+    if (!uri) return;
+    var im = document.createElement('img');
+    im.alt = '';
+    im.src = uri;
+    im.addEventListener('click', function (ev) {
+      ev.stopPropagation();
+      if (imgLike.path) vpost({ type: 'openPath', path: imgLike.path });
+      else vpost({ type: 'openImage', data: imgLike.data, mimeType: imgLike.mimeType || 'image/png' });
+    });
+    bindThumbHover(im, imgLike);
+    im.onload = function () { remeasure(b); };
+    slot.appendChild(im);
+  }
+  /** 取不到图（白名单拒/超 4MB/读盘失败）：占位退成胶囊文字，不留下一个空灰方块 */
+  function degradeThumb(slot: HTMLElement) {
+    var name = String(slot.getAttribute('data-name') || '');
+    var b = (slot as any)._bubble;
+    var pill = el('span', 'ap-pill ap-img', name ? '@' + shortenName(name) : '');
+    if (name) pill.title = '@' + name;
+    if (slot.parentNode) slot.parentNode.replaceChild(pill, slot);
+    remeasure(b);
+  }
+  /** 宿主回包：把 data URI 填进等着的占位（同一 path 只请求一次，重绘后直达缓存） */
+  function applyImageData(m: any) {
+    var p = String((m && m.path) || '');
+    if (!p) return;
+    var wait = imgWait[p] || [];
+    delete imgWait[p];
+    var i;
+    if (m.dataUri) {
+      imgCache.set(p, String(m.dataUri));
+      if (imgCache.size > IMG_CACHE_MAX) {
+        var oldest = imgCache.keys().next().value;
+        if (oldest !== undefined) imgCache.delete(oldest);
+      }
+      for (i = 0; i < wait.length; i++) if (wait[i] && wait[i].parentNode) mountThumb((wait[i] as any)._bubble, wait[i], { path: p });
+      return;
+    }
+    imgFail[p] = 1;
+    for (i = 0; i < wait.length; i++) if (wait[i] && wait[i].parentNode) degradeThumb(wait[i]);
+  }
+  // 缩略图占位 span → 真实 <img>（两路源：data-ix 的老 base64 / data-path 的按路径取图）
   function fillThumbSlots(b: HTMLElement, images: any[]) {
     var slots = b.querySelectorAll('.ap-thumb');
     for (var i = 0; i < slots.length; i++) {
       (function (slot) {
-        var ix = Number(slot.getAttribute('data-ix'));
-        var img0 = images[ix]; if (!img0) return;
-        var im = document.createElement('img');
-        im.alt = '';
-        im.src = 'data:' + (img0.mimeType || 'image/png') + ';base64,' + img0.data;
-        im.addEventListener('click', function (ev) { ev.stopPropagation(); vpost({ type: 'openImage', data: img0.data, mimeType: img0.mimeType || 'image/png' }); });
-        bindThumbHover(im, img0);
-        im.onload = function () { requestAnimationFrame(function () { (b as any)._fullH = b.scrollHeight; updateStickyChip(b as any); }); };
-        slot.appendChild(im);
+        (slot as any)._bubble = b; // 取图 / 降级后重测气泡高度用
+        var ix = slot.getAttribute('data-ix');
+        if (ix !== null) {
+          // 老路（工单31）：base64 就在消息里，同步画图，一问宿主都不必
+          var img0 = images[Number(ix)]; if (!img0) return;
+          mountThumb(b, slot, img0);
+          return;
+        }
+        var p = String(slot.getAttribute('data-path') || '');
+        if (!p) return;
+        var hit = imgCache.get(p);
+        if (hit) { mountThumb(b, slot, { path: p }); return; }
+        if (imgFail[p]) { degradeThumb(slot); return; }
+        // 同一 path 在途：后来的占位一起等同一个回包（整页重绘/同图多处出现都不重复问宿主）
+        if (imgWait[p]) { imgWait[p].push(slot); return; }
+        imgWait[p] = [slot];
+        // reqId 直接用 path：同一 path 在途只请求一次，天然唯一（回包侧认领也按 path）
+        vpost({ type: 'getImage', path: p, reqId: p });
       })(slots[i] as HTMLElement);
     }
   }
@@ -211,10 +329,12 @@ export function initMessageList(deps: MessageListDeps) {
     return imgPrevEl;
   }
   function showImgPrev(rc: DOMRect, img0: any) {
+    var uri = dataUriOf(img0); // 两路源统一成 data URI（老 base64 / 新按路径缓存）
+    if (!uri) return;
     var p = ensureImgPrev();
     p.innerHTML = '';
     var big = document.createElement('img');
-    big.src = 'data:' + (img0.mimeType || 'image/png') + ';base64,' + img0.data;
+    big.src = uri;
     p.appendChild(big);
     p.style.display = 'block';
     var w = p.offsetWidth, h = p.offsetHeight;
@@ -230,7 +350,7 @@ export function initMessageList(deps: MessageListDeps) {
     im.addEventListener('mouseenter', function () { showImgPrev(im.getBoundingClientRect(), img0); });
     im.addEventListener('mouseleave', hideImgPrev);
   }
-  function addUser(text: string, imageCount?: number, codeInfo?: string, fileCount?: number, images?: any[], attachNames?: string[]) {
+  function addUser(text: string, imageCount?: number, codeInfo?: string, fileCount?: number, images?: any[], attachNames?: string[], attachPaths?: any[]) {
     // 子 agent 异步回报特殊标记渲染（2026-09-18 用户拍板升级：不隐藏，改独立卡片——
     // 防止被当成用户自己说的话；前版“直接不展示”作废）。前缀契约在 subagent 扩展的
     // sendUserMessage 处（"[子 agent sa-N 完成|失败|已终止] agent名: 输出"），改格式三处同步
@@ -256,7 +376,7 @@ export function initMessageList(deps: MessageListDeps) {
     for (var ui = 0; ui < imgsAll.length; ui++) used.push(false);
     adoptSticky(b); // 旧泡摘态 + 换钉住引用（细节与事故注释在 features/sticky.ts 的 adoptSticky）
     b.addEventListener('click', function () { b.classList.toggle('sticky-open'); updateStickyChip(b as any); });
-    if (shown0) { b.innerHTML = renderUserText(text, imgsAll, used, attachNames); } else { b.innerHTML = ico('filecode', 12) + ' ' + L.codeCtxBubble; }
+    if (shown0) { b.innerHTML = renderUserText(text, imgsAll, used, attachNames, attachPaths); } else { b.innerHTML = ico('filecode', 12) + ' ' + L.codeCtxBubble; }
     fillThumbSlots(b, imgsAll);
     // 工单31：没在正文里认领到的图（无图片 token 的旧记录 / 别处发来的）仍画在泡底，一个不丢
     var rest: any[] = [];
@@ -843,6 +963,8 @@ export function initMessageList(deps: MessageListDeps) {
     renderAll: renderAll,
     /** 工单44 刀B：宿主按需补读的压缩前历史到货（preCompact 帧）——只当折叠区数据源 */
     applyPreCompact: applyPreCompact,
+    /** 工单45：按路径取图回包（imageData 帧）——把 data URI 填进 / 降级掉等着的占位 */
+    applyImageData: applyImageData,
     /** 宿主告知当前会话文件（uiState/state 的 sessionFile）——换会话即作废折叠区（P0-1 第一道闸） */
     noteSession: noteSession,
     /** 瞬时 toast（同文去重、跨重渲重挂） */

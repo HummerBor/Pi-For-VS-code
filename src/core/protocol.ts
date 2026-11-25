@@ -29,6 +29,13 @@ export interface WvPromptMsg {
    *  displayText 里的 `@rules.md` 与用户手打的 @ 提示无法区分，只有宿主／webview 知道
    *  哪几个是真附件。重开会话时没有它，改由 messageList 从 `pi-attach-*` 路径反推 */
   attachNames?: string[];
+  /** 本次发送里**图片附件**的 名字 → 绝对路径（工单45）。气泡要在发送瞬间就画出缩略图，
+   *  而缩略图走 getImage 按路径取图（宿主白名单只认临时文件），没有路径就画不出来——
+   *  displayText 里的 `@名` 只有名字。重开会话不需要它：那时 text 里就是完整路径，
+   *  messageList 从 `pi-attach-*` / 工作区根反推。 */
+  attachPaths?: { name: string; path: string }[];
+  /** @deprecated 工单45（2026-11-25）：图片改「落临时文件 + 正文绝对路径」，与 pi CLI 一致，
+   *  prompt 不再带 base64。字段保留防旧客户端崩（宿主已不透传）。 */
   images?: { data: string; mimeType: string }[];
   /** @deprecated 2026-11-19：文件附件改成正文里的路径，宿主不再收 files */
   files?: { name: string; text?: string; path?: string }[];
@@ -88,6 +95,17 @@ export interface WvRevealSessionFileMsg {
 export interface WvOpenPathMsg {
   type: "openPath";
   path: string;
+}
+/** 工单45：气泡缩略图的「按路径取图」通道——webview 只给路径，宿主读盘回 data URI。
+ *  为什么不让 webview 自己读：webview 拿不到 fs。为什么不回 base64 塞进消息正文：
+ *  jsonl 里只该存路径（用户裁决），气泡要图才按需取。宿主侧有安全白名单（只认
+ *  `os.tmpdir()` 下 `pi-attach-` 开头的临时文件），否则 webview 可任意读盘。 */
+export interface WvGetImageMsg {
+  type: "getImage";
+  /** 绝对路径（`pi-attach-*` 临时文件） */
+  path: string;
+  /** 请求号：回包原样带回，webview 据此认领在途请求（同一 path 只请求一次） */
+  reqId: string;
 }
 /** 点击缩略图请求打开原图（工单31）：宿主 md5 去重写临时文件后走 openPath → VS Code 内置图片预览 */
 export interface WvOpenImageMsg {
@@ -219,6 +237,7 @@ export type WebviewToHost =
   | WvRevealSessionFileMsg
   | WvOpenPathMsg
   | WvOpenImageMsg
+  | WvGetImageMsg
   | WvGetFilesMsg
   | WvMoreMsg
   | WvSettingsMsg
@@ -281,11 +300,14 @@ export interface UserMsg {
   imageCount?: number;
   fileCount?: number;
   codeInfo?: string;
-  /** 原图 base64（工单31）：当场发送回显带图渲染缩略图；排队气泡等无数据路径不带此字段，
-   *  仍由 imageCount 兑底数字胶囊 */
+  /** @deprecated 工单45：图片不再走 base64 视觉通道（改按路径 getImage），宿主恒不发本字段。
+   *  老会话的 base64 在 RenderMsg 的消息 content 里（imgsOf 老路），不在此。 */
   images?: { data: string; mimeType: string }[];
   /** 本条消息的文件附件名（气泡把 `@名字` 画成胶囊用） */
   attachNames?: string[];
+  /** 本条消息的图片附件 名字 → 绝对路径（工单45）：气泡据此发 getImage 取缩略图。
+   *  重开会话无此字段，改由 messageList 从正文路径反推。 */
+  attachPaths?: { name: string; path: string }[];
 }
 export interface NewLiveMsg {
   type: "newLive";
@@ -441,6 +463,8 @@ export interface PendingImage {
   w?: number;
   h?: number;
 }
+/** @deprecated 工单45：图片附件改「落临时文件 + 正文绝对路径」（同非图片文件），宿主不再发
+ *  本消息；webview 侧的分发已删。类型保留（protocol 三处同步铁律：删字段是另一件事）。 */
 export interface AddImagesMsg {
   type: "addImages";
   images: PendingImage[];
@@ -825,7 +849,8 @@ export type HostToWebview =
   | CtxDetailMsg
   | UiStateMsg
   | CustomNoteMsg
-  | PreCompactMsg;
+  | PreCompactMsg
+  | ImageDataMsg;
 
 /* ══════════════ pi RPC 命令响应（宿主 ← pi） ══════════════ */
 
@@ -1089,4 +1114,19 @@ export interface PreCompactMsg {
    *  `budget` = 前缀超过 30MB 扫描上限（domain/jsonlPrefix.ts 的 MAX_SCAN_BYTES）。
    *  webview 据它在消息流顶部给一行可见说明（P2-1：不许静默消失）。 */
   skip?: "budget";
+}
+
+/** 工单45：`getImage` 的回包（宿主读盘 → data URI）。
+ *  失败（不在白名单 / >4MB / 读盘炸弹）只回 `ok:false`，**不解释原因**：白名单是安全边界，
+ *  把「为什么拒」回给 webview 等于给探测者一份地图；webview 侧降级成胶囊即可。 */
+export interface ImageDataMsg {
+  type: "imageData";
+  /** 原样带回请求号（认领在途请求） */
+  reqId: string;
+  /** 请求的路径（webview 按 path 入缓存，同一路径后续重绘直接复用） */
+  path: string;
+  /** `data:<mime>;base64,...`；失败时缺省 */
+  dataUri?: string;
+  /** 取图失败（白名单拒 / 超 4MB / 读失败） */
+  ok?: boolean;
 }

@@ -11,6 +11,7 @@ import { getAgentDirSync, findBundledPiCli, findNodeRuntime, findPiOnPath } from
 import { openTranscriptTab, reloadTranscript, pushTranscriptStream } from "./transcriptTab";
 import { markWebviewAttached } from "./webviewGuard";
 import { displayNameFor } from "../domain/subagentNames";
+import { isImageName } from "../domain/attachDisplay";
 import { PRICE_TABLE_TEMPLATE } from "../domain/priceTable";
 import { setDisplayNameLookup } from "../domain/subagentSnapshot";
 // S 刀：piClient 的 bench 调试行与 panel 同落一个 debug log（dbgLog 为函数声明，提升可用）
@@ -1518,41 +1519,32 @@ export class ChatPanelProvider implements vscode.WebviewViewProvider {
     // cancelled：静默返回现状
   }
 
-  /** 从电脑选择图片/文件 → 图片转 base64 塞进附件栏，其他文件读成文本注入上下文（/ 菜单「上传文件」用） */
+  /** 从电脑选择图片/文件（/ 菜单「上传文件」用）：**一律只给路径**，一个字节都不读。
+   *
+   *  工单45（2026-11-25 用户拍板）：图片不再读成 base64 走 images[] 视觉通道，而是和非图片
+   *  一样「落路径进正文」（与 pi CLI 的粘贴行为一致）——jsonl 只存路径、图像块不再常驻
+   *  上下文、模型要看图自己 read。图片不限量、非图片仍保留 5 个上限（现有规则不动）。 */
   private async pickLocalFiles(): Promise<void> {
     const uris = await vscode.window.showOpenDialog({
       canSelectMany: true,
       filters: { [this.L.allFiles]: ["*"] },
     });
     if (!uris?.length) return;
-    const images: any[] = [];
-    const imgExts = [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"];
-    const textFiles: { name: string; text?: string; path?: string }[] = [];
+    const files: { name: string; path: string }[] = [];
+    let others = 0;
     for (const uri of uris) {
       try {
-        const ext = path.extname(uri.fsPath).toLowerCase();
-        if (imgExts.includes(ext)) {
-          const data = fs.readFileSync(uri.fsPath).toString("base64");
-          const mime =
-            ext === ".png" ? "image/png" :
-              ext === ".gif" ? "image/gif" :
-                ext === ".webp" ? "image/webp" :
-                  ext === ".bmp" ? "image/bmp" : "image/jpeg";
-          images.push({
-            data,
-            mimeType: mime,
-            name: path.basename(uri.fsPath),
-          });
-        } else if (textFiles.length < 5) {
-          // 路径模式：把绝对路径传给 webview，由 webview 传给 pi 让 pi 自己读
-          textFiles.push({ name: path.basename(uri.fsPath), path: uri.fsPath });
-        }
+        const name = path.basename(uri.fsPath);
+        if (isImageName(name)) { files.push({ name, path: uri.fsPath }); continue; }
+        if (others >= 5) continue;
+        others++;
+        // 路径模式：把绝对路径传给 webview，由 webview 传给 pi 让 pi 自己读
+        files.push({ name, path: uri.fsPath });
       } catch {
         // ignore
       }
     }
-    if (images.length) this.post({ type: "addImages", images });
-    if (textFiles.length) this.post({ type: "addFiles", files: textFiles });
+    if (files.length) this.post({ type: "addFiles", files });
   }
 
   /** 点击状态栏模式徽标 → 弹出权限模式选择（直接写 mode.json，pi 扩展在下次工具调用时生效） */

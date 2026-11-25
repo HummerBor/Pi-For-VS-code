@@ -58,8 +58,6 @@ export interface SessionViewDeps {
   ico: (name: string, size?: number) => string;
   /** HTML 转义（main.ts 的 esc） */
   esc: (s: any) => string;
-  /** 超长名字中段省略（main.ts 的 shorten） */
-  shorten: (s: string, max: number) => string;
   /** acquireVsCodeApi 原始句柄：vpost 直接用它（视图级上行自己带 tabId，不走打标桥） */
   vscodeApi: { postMessage(msg: unknown): void };
   /** 页面级上行对象（读活动页签打标）：状态行的 postPage 走这条 */
@@ -103,7 +101,6 @@ export function initSessionView(deps: SessionViewDeps): SessionViewApi {
   var el = deps.el;
   var ico = deps.ico;
   var esc = deps.esc;
-  var shorten = deps.shorten;
   var vscodeApi = deps.vscodeApi;
   var vscode = deps.vscode;
   var sentHistory = deps.history;
@@ -173,7 +170,7 @@ export function initSessionView(deps: SessionViewDeps): SessionViewApi {
   // 归模块独占（本文件不再持有 pendingImages/pendingFiles/sg*）；页面级 sentHistory /
   // slashCmds / workspaceFiles / codeCtx 一律注入引用或 getter，不复制（见模块头注释）。
   var composer = initComposer({
-    q: q, post: vpost, lang: L, el: el, esc: esc, shorten: shorten,
+    q: q, post: vpost, lang: L, el: el, esc: esc,
     notice: notice,
     history: sentHistory,
     getCodeCtx: function () { return codeCtx; }, isCodeOn: function () { return codeOn; },
@@ -519,7 +516,7 @@ export function initSessionView(deps: SessionViewDeps): SessionViewApi {
     // 工单24：重绘在途（延后一拍）时流式事件先排队，等重绘落地再按原序补（见 pendingStream 注释）
     if (renderQ.queueDuringRender(m)) return;
     if (m.type === 'user') {
-      addUser(m.text, m.imageCount, m.codeInfo, m.fileCount, m.images, m.attachNames);
+      addUser(m.text, m.imageCount, m.codeInfo, m.fileCount, m.images, m.attachNames, m.attachPaths);
     }
     // 工单43：扩展注入的 custom 消息（display 为真的）实时上屏；历史重绘走 render 快照里的
     // role:"custom"（renderAll 整树重建后由快照接管，不重复）
@@ -617,8 +614,9 @@ export function initSessionView(deps: SessionViewDeps): SessionViewApi {
     }
     else if (m.type === 'codeCtx') { codeCtx = m.ctx; renderCodeChipAll(); }
     // 待发附件归 features/composer.ts 独占：预检/去重/附件条重渲全在模块内（第 4 刀）
-    else if (m.type === 'addImages') composer.addImages(m.images);
     else if (m.type === 'addFiles') composer.addFiles(m.files);
+    // 工单45：气泡缩略图的「按路径取图」回包 → 消息区把 data URI 填进占位 span
+    else if (m.type === 'imageData') msgList.applyImageData(m);
     else if (m.type === 'slashList') { slashCmds = m.commands || []; updateSuggest(); }
     else if (m.type === 'fileList') { workspaceFiles = m.files || []; workspaceRoot = m.root || ''; updateSuggest(); }
     else if (m.type === 'state') { applyState(m); noteSession(m.sessionFile); ctxPop.scheduleQuery(); }

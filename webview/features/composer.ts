@@ -11,9 +11,14 @@
  *   删字符就删掉。textarea 装不了 DOM 胶囊，所以走「镜像层」：
  *     #input        纯文本，字由它显示 —— 光标/输入法/撤销栈/回溯全是原生行为，一项没改
  *     #inputmirror  同一段文字再画一遍，只上色不显字（color:transparent），token 区间套圆角底色
- *   两层同字体同宽度同换行 → 天然对齐。发送时才还原：文件 token → 绝对路径写回正文（模型看到的
- *   就是 pi TUI 那种路径，见 pi 的 interactive-mode.js handleClipboardPaste）；图片 token → 剥掉，
- *   仍走 images[] base64 视觉通道（比让模型自己 read 临时文件更直接，是插件比 TUI 多出来的能力）。
+ *   两层同字体同宽度同换行 → 天然对齐。发送时才还原：token → 绝对路径写回正文（模型看到的
+ *   就是 pi TUI 那种路径，见 pi 的 interactive-mode.js handleClipboardPaste）。
+ *
+ * ★ 图片与文件同一模型（工单45，2026-11-25 用户拍板）：图片不再走 `images[]` base64 视觉
+ *   通道，而是跟普通文件一样——落临时文件、正文写绝对路径。原口径（base64 直给模型，
+ *   「插件比 TUI 多出来的能力」）代价是 base64 进 jsonl、图像块常驻上下文（每轮重复付图像
+ *   token，压缩后模型再也看不到）；现在与 pi CLI 一致，模型要看图自己 read（pi 原生支持
+ *   读图并自动 resize）。气泡里的缩略图另走「按路径取图」（宿主 getImage → data URI）。
  *
  * ★ 红线一（事故级）：本模块**不许**给 `#input` / `#send` 绑 `bindComposerOnce` 已经绑过的
  *   事件（click/keydown/paste/input/compositionend）——两边各绑一次 → 一次点击发**两条** prompt。
@@ -27,7 +32,7 @@
  *   这里只经 deps.resetHist / deps.histNav 转调（`histNav` 正文里调 autoSize，故它留在 main.ts）。
  *
  * 状态归属（见 core/state.ts 头注释的「同一份状态不许两边各留一份」）：
- * - 本模块**独占**：attaches（token 登记表）/ imgSeq / lastRanges / previewEl /
+ * - 本模块**独占**：attaches（token 登记表）/ lastRanges / previewEl /
  *   sgList / sgSel / sgKind / slashMenuOn
  *  （原 main.ts 视图闭包里的成员，搬家后只有这里持有；main.ts 一律经本模块 API 读写）。
  * - 外部持有、本模块只读：sentHistory（模块级一份 = 所有会话通用）、slashCmds /
@@ -38,6 +43,7 @@
  * prompt）一律不动；本刀只改附件的展示与组包方式（附件条 → 正文 token + 镜像胶囊），
  * 宿主侧 prompt 不再收 files。
  */
+import { isImageName } from "../../src/domain/attachDisplay";
 
 export interface ComposerDeps {
   /** 查本视图内的元素（原 makeSessionView 的 q()；ID 各视图重复，必须 scope 到视图） */
@@ -48,8 +54,6 @@ export interface ComposerDeps {
   lang: Record<string, any>;
   /** 建 DOM 工具（原 el） */
   el: (tag: string, cls: string, text?: string) => HTMLElement;
-  /** 中段省略（main.ts 的 shorten：保头保尾，扩展名不会被吃掉）——图片 token 用文件名。 */
-  shorten: (s: string, max: number) => string;
   /** HTML 转义（原 esc）。镜像层要把正文原样重画，转义是必需品 */
   esc: (s: any) => string;
   /** 瞬时 toast（仍在消息区第 5 刀，注入回调） */
@@ -86,8 +90,8 @@ export interface ComposerApi {
   handleFiles: (files: any, dt?: any) => void;
   hideSuggest: () => void;
   applySuggest: (item: any) => void;
-  /** 宿主 addImages / addFiles 回包（原 handleMsg 分支，往正文里插 token） */
-  addImages: (list: any) => void;
+  /** 宿主 addFiles 回包（原 addImages / addFiles 分支，往正文里插 token）；addImages 已随
+   *  工单45 退场（图片与文件同一通道），protocol 的消息类型保留 */
   addFiles: (list: any) => void;
   /** 程序化改 #input.value 后重画镜像层胶囊（不调就是「字变了、胶囊没跟」） */
   syncMirror: () => void;
@@ -99,7 +103,6 @@ export function initComposer(deps: ComposerDeps): ComposerApi {
   var vpost = deps.post;
   var L = deps.lang;
   var el = deps.el;
-  var shorten = deps.shorten;
   var esc = deps.esc;
   var notice = deps.notice;
   var sentHistory = deps.history; // 页面级数组引用（不复制）：send 入账 + histNav 读
@@ -113,9 +116,10 @@ export function initComposer(deps: ComposerDeps): ComposerApi {
   var suggestEl = deps.q('#suggest');
 
   // 待发附件登记表（本模块独占）：正文里的 token ↔ 真实附件。
-  // 文件带 path（发送时写回正文，模型看到的就是路径）；图片带 base64 + 尺寸（发送时进 images[]）。
+  // 工单45 起图片与文件同一模型：一律 `{ token, path, name, img }`——path 是宿主落好的
+  // 绝对路径（字节通道的 `%TEMP%\pi-attach-*`，或资源管理器拖入/上传菜单的 fsPath），
+  // 发送时写回正文，模型看到的就是路径；`img` 只用于镜像层换个颜色（`.ap-pill.ap-img`）。
   var attaches: any[] = [];
-  var imgSeq = 0;   // 图片 token 编号：只增不减，删掉的编号不复用（避免两个 token 同号）
   var lastRanges: any[] = []; // 最近一次镜像渲染的 token 区间（hover 命中判定用）
   // hover 预览浮层：镜像层 pointer-events:none（否则挡住 textarea 输入），指针事件全在
   // textarea 上，见 onInputHover。挂 #composer 里，视图销毁时跟着走。
@@ -164,7 +168,7 @@ export function initComposer(deps: ComposerDeps): ComposerApi {
     for (var i = 0; i < ranges.length; i++) {
       var r = ranges[i];
       html += esc(text.slice(pos, r.start));
-      html += '<span class="ap-pill' + (r.a.kind === 'image' ? ' ap-img' : '') + '">' + esc(text.slice(r.start, r.end)) + '</span>';
+      html += '<span class="ap-pill' + (r.a.img ? ' ap-img' : '') + '">' + esc(text.slice(r.start, r.end)) + '</span>';
       pos = r.end;
     }
     html += esc(text.slice(pos));
@@ -176,7 +180,6 @@ export function initComposer(deps: ComposerDeps): ComposerApi {
     mirrorEl.style.height = input.offsetHeight + 'px';
     mirrorIn.style.transform = 'translateY(' + (-input.scrollTop) + 'px)';
   }
-  function hasImg(data) { for (var i = 0; i < attaches.length; i++) { if (attaches[i].kind === 'image' && attaches[i].data === data) return true; } return false; }
   // ── token 插入 ──
   // 光标处插入（setRangeText 保留 textarea 原生撤销栈）。程序化写入不触发 input 事件，
   // 所以高度与镜像要手动补 —— autoSize 末尾会调 syncMirror。
@@ -234,39 +237,23 @@ export function initComposer(deps: ComposerDeps): ComposerApi {
     input.focus();
     if (i >= 0) { var e = i + tok.length; input.setSelectionRange(e, e); }
   }
-  /** 文件 → 光标处插 `@文件名` token，登记绝对路径。同一路径已登记过就只挪光标，不插第二份
-   *  （对应旧版的「无感去重」；同名不同路径另算一份，靠 tokenRanges 的顺序认领区分）。 */
+  /** 附件 → 光标处插 `@文件名` token，登记绝对路径（图片与普通文件一视同仁：工单45）。
+   *  同一路径已登记过就只挪光标，不插第二份（对应旧版的「无感去重」；同名不同路径另算一份，
+   *  靠 tokenRanges 的顺序认领区分）。 */
   function attachPath(pathStr: string, name: string) {
     var base = String(name || pathStr || 'file').split(/[\\/]/).pop() || 'file';
     var tok = '@' + base;
     for (var i = 0; i < attaches.length; i++) {
-      if (attaches[i].kind !== 'file' || attaches[i].path !== pathStr) continue;
+      if (attaches[i].path !== pathStr) continue;
       // 同一路径已在正文里：只把光标挪过去，不插第二份（旧「无感去重」语义）。
       // token 已被删掉的条目不兑（否则丢了一个就再也插不回来），直接替换掉这条登记
       if (input.value.indexOf(attaches[i].token) !== -1) { focusToken(attaches[i].token); return; }
       attaches.splice(i, 1);
       break;
     }
-    attaches.push({ token: tok, kind: 'file', path: pathStr, name: base });
+    attaches.push({ token: tok, path: pathStr, name: base, img: isImageName(base) });
     insertToken(tok);
   }
-  /** 图片 → 光标处插一个 token，登记 base64。发送时图片按出现顺序进 images[]。
-   *  token 优先用图片**文件名**（用户看得懂，比 `[图片1]` 有信息量）；名字太长中段省略，
-   *  没像样名字的（剪贴板里的 image.png / blob / clipboard-1）退回 i18n 的 `[图片N]`。
-   *  重名必须消歧（补 #N）：两枚同文 token 会被 tokenRanges 当成同一份，图会错位。 */
-  function pushImage(p: any) {
-    if (hasImg(p.data)) return; // 同一张图重复粘/拖：无感跳过
-    var nm = String(p.name || '').replace(/[\[\]]/g, '');
-    var generic = !nm || /^(image|blob|clipboard|paste)([-_. ]?\d+)?(\.\w+)?$/i.test(nm);
-    var tok: string;
-    if (generic) { imgSeq++; tok = String(L.imgToken || '[图片{n}]').replace('{n}', String(imgSeq)); }
-    else tok = '[' + shorten(nm, 24) + ']';
-    var base = tok, dup = 1;
-    while (hasToken(tok)) { dup++; tok = base.replace(/\]$/, '') + '#' + dup + ']'; }
-    attaches.push({ token: tok, kind: 'image', name: nm || 'image', data: p.data, mimeType: p.mimeType || 'image/png', w: p.w, h: p.h });
-    insertToken(tok);
-  }
-  function hasToken(t: string): boolean { for (var i = 0; i < attaches.length; i++) { if (attaches[i].token === t) return true; } return false; }
   function handleFiles(files, dt) {
     // VS Code 资源管理器拖入：File 对象无 MIME 无 path，但 dataTransfer 带资源 URI
     var uris = null;
@@ -281,69 +268,41 @@ export function initComposer(deps: ComposerDeps): ComposerApi {
     if (uris && (!files || !files.length)) { vpost({ type: 'attachUri', uris: uris }); return; }
     for (var i = 0; i < files.length; i++) {
       var f = files[i];
-      // 图片判定：f.type 不可靠——从 VS Code 资源管理器拖入的 File 没有 MIME（type 为空），
-      // 只看 type 会把图片误判成普通文件；用扩展名兑底
-      var isImg = f.type.indexOf('image/') === 0 || /\.(png|jpe?g|gif|webp|bmp)$/i.test(f.name || '');
-      if (!isImg) {
-        // 数量不设限（用户裁决 2026-09-11「不限制」；路径模式只传字符串，个数不影响开销）
-        // 路径模式：只传路径，不读内容，不限大小。三级兑底：
-        // ① Electron 暴露的 f.path（部分版本 OS 拖入可用）
-        var p = (f as any).path;
-        if (p) { attachPath(p, f.name); continue; }
-        // ② 资源 URI（VS Code 资源管理器拖入）→ 宿主转 fsPath 后回发 addFiles
-        if (uris && uris.length) {
-          vpost({ type: 'attachUri', uris: uris });
-          uris = null; // 一拖多文件只发一次，URI 已覆盖整个 drop
-          continue;
-        }
-        // ③ 字节通道：OS 拖入拿不到任何路径 → 读 base64 交宿主落临时文件（20MB 上限防 webview 卡死）
-        if (f.size > 20 * 1024 * 1024) { notice(L.attachTooBig + (f.name || '')); continue; }
-        (function(file) {
-          var r = new FileReader();
-          r.onload = function() {
-            var data = String(r.result || '').split(',')[1] || '';
-            if (!data) { notice('ⓐ ' + L.dragNoPath); return; }
-            vpost({ type: 'attachFile', name: file.name || 'file', data: data });
-          };
-          r.readAsDataURL(file);
-        })(f);
+      // 工单45：图片与文件走同一条三级兑底（不再有图片专用分支）——图片也必须落成**路径**，
+      // 否则又回到 base64 走 images[] 的旧模型（jsonl 存图、图像块常驻上下文）。
+      // 数量不设限（用户裁决 2026-09-11「不限制」；路径模式只传字符串，个数不影响开销）。
+      // 路径模式：只传路径，不读内容，不限大小。三级兑底：
+      // ① Electron 暴露的 f.path（部分版本 OS 拖入可用）
+      var p = (f as any).path;
+      if (p) { attachPath(p, f.name); continue; }
+      // ② 资源 URI（VS Code 资源管理器拖入）→ 宿主转 fsPath 后回发 addFiles
+      if (uris && uris.length) {
+        vpost({ type: 'attachUri', uris: uris });
+        uris = null; // 一拖多文件只发一次，URI 已覆盖整个 drop
         continue;
       }
-      // 图片数量同样不设限（同上裁决）
+      // ③ 字节通道：OS 拖入/剪贴板拿不到任何路径 → 读 base64 交宿主落临时文件（20MB 上限防 webview 卡死）
+      if (f.size > 20 * 1024 * 1024) { notice(L.attachTooBig + (f.name || '')); continue; }
       (function(file) {
         var r = new FileReader();
         r.onload = function() {
-          let url = String(r.result);
-          var data = url.split(',')[1] || '';
-          if (!data) return;
-          var probe = new Image();
-          probe.onerror = function() { notice('ⓐ ' + L.imgReadFail + (file.name || '') + L.imgReadFailSuf.replace('{v}', file.type || L.unknown)); };
-          if (!file.type) { url = 'data:image/png;base64,' + data; }
-          probe.onload = function() {
-            // 尺寸过小的图片模型端会报 400（图片输入格式/解析错误），直接拦下
-            if (probe.naturalWidth < 16 || probe.naturalHeight < 16) { notice('ⓐ ' + L.imgTooSmall.replace('{w}', probe.naturalWidth).replace('{h}', probe.naturalHeight)); return; }
-            pushImage({ data: data, mimeType: file.type || 'image/png', name: file.name || 'image.png', w: probe.naturalWidth, h: probe.naturalHeight });
-          };
-          probe.src = url;
+          var data = String(r.result || '').split(',')[1] || '';
+          if (!data) { notice('ⓐ ' + L.dragNoPath); return; }
+          vpost({ type: 'attachFile', name: file.name || 'file', data: data });
         };
         r.readAsDataURL(file);
       })(f);
     }
   }
-  // ── hover 预览（补回失去的附件条信息：图片缩略图 / 文件全路径）──
+  // ── hover 预览（补回失去的附件条信息：文件全路径）──
   // 镜像层 pointer-events:none（否则抢掉 textarea 的点击与光标定位），所以命中判定只能
   // 在 textarea 的 mousemove 里自己算：遍历镜像层的胶囊矩形，落在哪个上面就预览哪个。
   function hidePreview() { previewEl.style.display = 'none'; }
   function showPreview(a: any, rc: DOMRect) {
     previewEl.innerHTML = '';
-    if (a.kind === 'image') {
-      var im = document.createElement('img');
-      im.src = 'data:' + a.mimeType + ';base64,' + a.data;
-      previewEl.appendChild(im);
-      previewEl.appendChild(el('div', 'ap-path', a.name + (a.w ? ' ' + a.w + '\u00d7' + a.h : '')));
-    } else {
-      previewEl.appendChild(el('div', 'ap-path', String(a.path || a.name)));
-    }
+    // 工单45：图片不再带 base64（发送时就是正文里的一条路径），hover 只看得到全路径。
+    // 知道代价：旧版悬停图片胶囊能出大图，现在不能——要图走气泡（气泡有按路径取图通道）。
+    previewEl.appendChild(el('div', 'ap-path', String(a.path || a.name)));
     previewEl.style.display = 'block';
     // 固定定位（视口坐标）：胶囊在输入框内，浮层只在它上方/下方，无需跟 input 一起滚动
     var w = previewEl.offsetWidth, h = previewEl.offsetHeight;
@@ -496,35 +455,39 @@ export function initComposer(deps: ComposerDeps): ComposerApi {
     syncMirror(); // 程序化写 value 不触发 input 事件，镜像得手动重画
   }
   // 发送：token 到这刻才还原，一次产出两个版本：
-  //   text    → 发给模型：文件 token 换成**绝对路径**（跟 pi TUI 夹在句子里一样）；图片 token
-  //             留着（模型会同时收到 image 块，句子里留个 `[图片N]` 等于标出「图插在这」）
-  //   display → 给用户看（气泡/排队条/自动命名）：文件保留 `@文件名`，图片 token 也保留——
-  //             气泡渲染时同一位置换成内联缩略图（见 messageList.renderUserText）
-  // 两边都保留图片 token 还有一个硬理由：会话 jsonl 存的是 text，重开时气泡要从它重建，
-  // 剔掉就重建不出来，会出现「刚发时图在句中、重开跑到泡底」的不一致。
+  //   text    → 发给模型：token 换成**绝对路径**（跟 pi TUI 夹在句子里一样）；工单45 起图片
+  //             文件同形（也落成路径，不再有 image 块要额外拼）
+  //   display → 给用户看（气泡/排队条/自动命名）：保留 `@文件名`——气泡渲染时图片位置换成
+  //             内联缩略图（按路径取图，见 messageList.renderUserText）
+  // jsonl 存的是 text（路径）：重开时气泡从它重建——名字靠 shortenAttachPaths 反推，
+  // 图靠 getImage 重新取，“刚发时好看、重开变长路径”的不一致依旧不会出现。
   function resolveTokens(t: string) {
     var ranges = tokenRanges();
-    var out = '', disp = '', pos = 0, imgs: any[] = [];
+    var out = '', disp = '', pos = 0;
     for (var i = 0; i < ranges.length; i++) {
       var r = ranges[i];
-      out += t.slice(pos, r.start);
-      disp += t.slice(pos, r.start);
-      if (r.a.kind === 'file') { out += r.a.path || ''; disp += t.slice(r.start, r.end); }
-      else { out += t.slice(r.start, r.end); disp += t.slice(r.start, r.end); imgs.push({ data: r.a.data, mimeType: r.a.mimeType }); }
+      out += t.slice(pos, r.start) + (r.a.path || '');
+      disp += t.slice(pos, r.start) + t.slice(r.start, r.end);
       pos = r.end;
     }
     out += t.slice(pos);
     disp += t.slice(pos);
-    return { text: out, display: disp, images: imgs };
+    return { text: out, display: disp };
   }
-  /** 本次草稿里还有哪些文件附件在正文里（气泡靠它把 `@名字` 画成胶囊，而不是靠猜） */
-  function attachNames(): string[] {
-    var out: string[] = [];
+  /** 本次草稿里还有哪些附件在正文里（气泡靠它把 `@名字` 画成胶囊/缩略图，而不是靠猜）；
+   *  同时给出 名字→绝对路径——气泡当场要画缩略图（走宿主 getImage），光有名字凑不出图。 */
+  function attachRefs(): { names: string[]; paths: { name: string; path: string }[] } {
+    var names: string[] = []; var paths: { name: string; path: string }[] = [];
     for (var i = 0; i < lastRanges.length; i++) {
       var a = lastRanges[i].a;
-      if (a && a.kind === 'file' && out.indexOf(a.name) < 0) out.push(a.name);
+      if (!a || !a.path) continue;
+      if (names.indexOf(a.name) < 0) names.push(a.name);
+      // 同名不同路径（两枚 image.png）要保两份：气泡按出现顺序认领，去重会让第二枚图错显第一枚
+      var seen = false;
+      for (var j = 0; j < paths.length; j++) if (paths[j].name === a.name && paths[j].path === a.path) { seen = true; break; }
+      if (!seen) paths.push({ name: a.name, path: a.path });
     }
-    return out;
+    return { names: names, paths: paths };
   }
   function send() {
     // ★ 顺序不能换：先归一（toHalfWidth 是 1 字符对 1 字符，长度不变，token 下标照旧可用）
@@ -533,23 +496,26 @@ export function initComposer(deps: ComposerDeps): ComposerApi {
     var res = resolveTokens(raw);
     var t = res.text.trim();
     var shown = res.display.trim();
-    var imgs = res.images;
-    if (!t && !imgs.length) return;
-    var names = attachNames(); // ★ 必须在清空登记表之前取（下面 attaches/lastRanges 都要清）
+    // 工单45：正文就是路径，空正文 = 没东西可发（旧版「只有图没字」用 L.seeImage 兑底，
+    // 现在图的路径就在正文里，那句兑底不再有存在理由）
+    if (!t) return;
+    var refs = attachRefs(); // ★ 必须在清空登记表之前取（下面 attaches/lastRanges 都要清）
+    var names = refs.names;
     var attachCode = deps.getCodeCtx() && deps.isCodeOn(); // ★ 页面级 codeCtx/codeOn 只读注入
-    // 输入历史入账记**显示形态**（带 `@文件名`、不带图片 token）：回溯取回时它只是普通文字，
-    // 附件不跟着回来（登记表已清）——已知取舍，总比把 base64 / 临时路径塞进历史好。
+    // 输入历史入账记**显示形态**（带 `@文件名`）：回溯取回时它只是普通文字，
+    // 附件不跟着回来（登记表已清）——已知取舍，总比把临时路径塞进历史好。
     if (shown && sentHistory[sentHistory.length - 1] !== shown) { sentHistory.push(shown); if (sentHistory.length > 200) sentHistory.shift(); }
     deps.resetHist(); // 回溯复位：下次 ↑ 从最新一条重新开始（histIdx/histDraft 住 main.ts）
     input.value = '';
-    attaches = []; imgSeq = 0; lastRanges = [];
+    attaches = []; lastRanges = [];
     hidePreview();
     autoSize();
     deps.resetNotice(); // 新回合开始：瞬时反馈（含压缩完成）不再跨回合存活，与 pi TUI 状态行语义一致
     // files 通道已废：文件附件改成正文里的路径，宿主不再拼「--- 附件 ---」头部块。
-    // text = 发给模型的（文件 token 已换成绝对路径）；displayText = 气泡/排队条/会话名用的
-    // 原文形态（`@文件名`，图片 token 已剥）——不分开的话气泡里就是一条临时文件路径。
-    vpost({ type: 'prompt', text: t || (imgs.length ? L.seeImage : (attachCode ? L.seeCode : '')), displayText: shown, attachNames: names, images: imgs, attachCode: !!attachCode });
+    // text = 发给模型的（token 已换成绝对路径）；displayText = 气泡/排队条/会话名用的
+    // 原形形态（`@文件名`）——不分开的话气泡里就是一条临时文件路径。
+    // images 一律不带（工单45，与 pi CLI 一致）；attachPaths 只给气泡当场画缩略图用。
+    vpost({ type: 'prompt', text: t || (attachCode ? L.seeCode : ''), displayText: shown, attachNames: names, attachPaths: refs.paths, attachCode: !!attachCode });
   }
   // 自适应高度：随内容增长，到 220px 上限后改为内部滚动（消息区不会被挤没）
   // 末尾必调 syncMirror：高度/内部滚动条一变，镜像的尺寸与换行就得重算（同一帧对齐）
@@ -647,28 +613,8 @@ export function initComposer(deps: ComposerDeps): ComposerApi {
     var files = filesFromClipboard((e.clipboardData || {}).items || []);
     if (files.length) { e.preventDefault(); handleFiles(files, null); }
   }
-  /** 宿主转发图片（复制图片 / 上传菜单等入口）：逐张预检尺寸 → 登记成图片 token。
-   *  token 只是正文里的位置标记，图片本体仍走 images[] base64 视觉通道（比 pi TUI
-   *  让模型自己 read 临时文件更直接）。原住 handleMsg 的 addImages 分支内嵌 IIFE。 */
-  function addImages(images: any) {
-    var list = images || []; var k = 0;
-    function nextAdi() {
-      if (k >= list.length) return;
-      var p = list[k++]; if (!p.mimeType) p.mimeType = 'image/png';
-      var probe = new Image();
-      probe.onload = function() {
-        if (probe.naturalWidth < 16 || probe.naturalHeight < 16) { notice('ⓐ ' + L.imgTooSmall2.replace('{w}', probe.naturalWidth).replace('{h}', probe.naturalHeight).replace('{v}', p.name || '')); nextAdi(); return; }
-        p.w = probe.naturalWidth; p.h = probe.naturalHeight;
-        pushImage(p); // 同一张图重复：pushImage 内按 base64 去重（宿主转发同样去重）
-        nextAdi();
-      };
-      probe.onerror = function() { notice('ⓐ ' + L.imgReadFail + (p.name || '')); nextAdi(); };
-      probe.src = 'data:' + p.mimeType + ';base64,' + p.data;
-    }
-    nextAdi();
-  }
   /** 宿主转发的文件清单（资源 URI / 字节通道落盘 / 上传菜单 → 收敛成绝对路径）：
-   *  直接在光标处插 token，不再进附件条。 */
+   *  直接在光标处插 token，不再进附件条。工单45 起图片也走这条（宿主不再发 addImages）。 */
   function addFiles(files: any) {
     var list = files || [];
     for (var i = 0; i < list.length; i++) {
@@ -684,7 +630,7 @@ export function initComposer(deps: ComposerDeps): ComposerApi {
     send: send, inputKeydown: inputKeydown, inputPaste: inputPaste,
     normalizeInputWidth: normalizeInputWidth, updateSuggest: updateSuggest, autoSize: autoSize,
     handleFiles: handleFiles, hideSuggest: hideSuggest, applySuggest: applySuggest,
-    addImages: addImages, addFiles: addFiles,
+    addFiles: addFiles,
     /** 程序化改 value 后手动重画镜像（fillInput / 取回排队 / 回溯等宿主与视图侧调用点） */
     syncMirror: syncMirror,
     /** 视图销毁时收尾：ResizeObserver 不断开则被观察的节点连同监听一起留活 */

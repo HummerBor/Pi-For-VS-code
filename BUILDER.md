@@ -8,6 +8,7 @@
 >
 > 最后更新：2026-10-22 整体瘦身——用户拍板「待用户实测都测试通过了，都可以归档了」，
 > 活动记录原 L9–L1637（1612 行）迁 归档.md 十，本文件 1637 行 → 百行内；当前无未完结施工项。
+> 2026-11-25 追加：工单45（图片附件改落临时文件 + 按路径取图）施工回报见文末，**待总监验收**。
 
 # 开工必读（摘自交接 6/7「关键证据」，全文在归档.md 十 10.1）
 
@@ -274,3 +275,24 @@
 - **边界 / 未做**：只对**新会话**生效（已在跑的面板要重开）；若下一轮发现 system 层仍压不住
   （模型偶尔更听伪造的 user 消息），再加一道 `context` 事件钩子直接改写那条消息 —— 先观察，别一次上两层。
   用户机器的 `~/.pi/agent/AGENTS.md` 另加了「技能调用」三条做个人双保险（不进仓库）。
+
+## 工单45 施工回报·图片附件改「落临时文件 + 正文路径」（2026-11-25，待总监验收）
+
+- **改动面**：`composer.ts` 删图片专用分支与 `images[]` 组包（图片与文件同一三级兜底，发送只给路径）/
+  `panel.pickLocalFiles` 图片不再读字节只给 `fsPath` / `piCore` prompt 不透传 `images`、新增 `getImage`
+  （白名单：`os.tmpdir()` 下且 basename 以 `pi-attach-` 开头，>4MB 或读失败回 `ok:false`，缓存 30 FIFO）/
+  `protocol` 追加 `WvGetImageMsg`+`ImageDataMsg`、三处 `images` 标 deprecated 不删 / 新 domain
+  `attachDisplay.ts`（`isImageName`、`shortenName` 20 字规则）/ `messageList` 气泡三态渲染（`data-path`
+  占位按路径取图、`@shortenName` 胶囊、老 `[图片N]`+`data-ix` 原样）/ 新 `test:attach` 22 例。
+- **验证**：`npm run compile` 绿（typecheck:webview + vite×2 + tsc）；`test:attach` 22/22、
+  `test:html` / `test:prefolddom` 52/0 / `test:changespage` 10 / `test:detail` 27/27 全绿；grep 守卫
+  `pushImage|hasImg` 零命中、prompt 构造处无 `images:`；气泡链路假 DOM 探针 13/13（发送瞬间 `data-path`
+  → getImage → `<img>`、同 path 只请求一次、长名缩写、老 base64 走 data-ix 不变）。详见
+  `.pi/reports/REPORT-t45.md`（不入库）。
+- **⚠️ 待总监裁定（产品级）**：上传菜单/资源管理器拖入的图片是工作区 fsPath，不在 `%TEMP%\pi-attach-*`
+  白名单内 → 气泡里降级成 `@文件名` 胶囊、**无缩略图**（粘贴/OS 拖入走字节通道的图正常出缩略图）。
+  最保守方案已选（白名单一字不动 + 优美降级），要补缩略图需新单（① pickLocalFiles 顺手落一份 tmp
+  副本，代价=清理策略；② 白名单加宿主 vetted 集合，等于放宽安全边界）。
+- **实现级自裁（已记录）**：protocol 追加最小必要字段 `attachPaths`（发送瞬间气泡要路径才能取图）；
+  输入框胶囊 hover 图片不再出大图（无 base64），改显全路径；webview 侧 `imgCache` 加 30 FIFO 上限。
+- **待真机**：工单验证 ①-⑤ 原样交用户（③ jsonl 里应是路径无 base64；④ 见上面⚠️）。

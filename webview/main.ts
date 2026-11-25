@@ -66,7 +66,7 @@ const L = STRINGS[((document.documentElement.lang || "zh") === "en" ? "en" : "zh
   // 浮窗、欢迎页快照、tabs 产出的 routeMsg/handleTabs/renderCodeChipAll）走 getter / 转发器
   // ——与 6a 的 initTabs 同口径。装配位置刻意留在原处：initTabs 的 makeView 就是这里返回的工厂。
   var sessionView = initSessionView({
-    lang: L, el: el, ico: ico, esc: esc, shorten: shorten,
+    lang: L, el: el, ico: ico, esc: esc,
     vscodeApi: vscodeApi, vscode: vscode,
     history: sentHistory, // ★ 页面级：注入数组引用，唯一持有者仍是本文件（跨页签一份）
     reportWvError: reportWvError,

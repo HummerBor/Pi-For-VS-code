@@ -187,6 +187,7 @@
     "watch:webview": "node scripts/build/watch-webview.mjs",
     "compile": "node scripts/release/vendor-pi.mjs && npm run typecheck:webview && npm run build:webview && tsc -p ./",
     "test:detail": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/test/toolDetail.test.mts",
+    "test:attach": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/test/imageAttach.test.mts",
     "test:subagent": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/test/subagentSnapshot.test.mts",
     "test:revert": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/test/patchRevert.test.mts",
     "test:jsonltail": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/test/jsonlTail.test.mjs",
