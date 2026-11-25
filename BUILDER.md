@@ -296,3 +296,16 @@
 - **实现级自裁（已记录）**：protocol 追加最小必要字段 `attachPaths`（发送瞬间气泡要路径才能取图）；
   输入框胶囊 hover 图片不再出大图（无 base64），改显全路径；webview 侧 `imgCache` 加 30 FIFO 上限。
 - **待真机**：工单验证 ①-⑤ 原样交用户（③ jsonl 里应是路径无 base64；④ 见上面⚠️）。
+
+### 工单45 返修（2026-11-25，P1：上传菜单/资源管理器拖入的图片无缩略图）✅ 已修
+
+- **改动面（只 4 个文件）**：`attachDisplay.ts` 新增 `isAllowedImagePath`（两道闸：扩展名必图 + tmp
+  `pi-attach-*` 或宿主放行集命中；vetted 也要过扩展名） / `piCore` 加 `vettedAttachPaths`
+  +`vouchAttachPaths`（resolve 后登记、200 FIFO），`attachUri`/`attachFile` 三处回发点登记，`getImage`
+  改调纯函数（4MB/缓存/不解释拒因一字未动） / `panel.pickLocalFiles` 下发前登记 / `test:attach` 22→32 例。
+- **验证**：compile 绿（EXIT=0）、`test:attach` 32/32、`test:html` OK、`test:changespage` 10 passed；
+  白名单探针直 import 生产实现，15 例 ALLOW 5 / DENY 10（前缀陷阱、未 vetted、vetted 但 `.md`、`..`
+  折到 tmp 外全部拒）。详见 `.pi/reports/REPORT-t45.md` 第九节。
+- **⚠️ 新增遗留（需总监知悉）**：放行集只在内存、重启即空 → 重启后上传菜单选的图片仍降级成胶囊
+  （粘贴/OS 拖入不受影响，落 tmp 走闸②(a)）；补法属新单，两条路都要拍板（会话加载时登记 user 消息里
+  的图片路径 / 只放行「当前工作区根之下」的图片路径）。

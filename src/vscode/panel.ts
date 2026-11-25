@@ -1544,7 +1544,13 @@ export class ChatPanelProvider implements vscode.WebviewViewProvider {
         // ignore
       }
     }
-    if (files.length) this.post({ type: "addFiles", files });
+    if (files.length) {
+      // 工单45 返修：这些是用户真实工作区路径（不在 os.tmpdir() 下），气泡缩略图要靠
+      // 「按路径取图」的放行集才能读到盘——**下发前**登记（webview 收到 addFiles 后可能
+      // 立刻发 getImage）。post 默认归活动标签，所以必须登记到活动标签那个 core 上。
+      this.core.vouchAttachPaths(files.map((f) => f.path));
+      this.post({ type: "addFiles", files });
+    }
   }
 
   /** 点击状态栏模式徽标 → 弹出权限模式选择（直接写 mode.json，pi 扩展在下次工具调用时生效） */

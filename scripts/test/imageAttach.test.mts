@@ -8,7 +8,9 @@
  * 20 字规则（len > 20 → 头 10 + `…` + 尾 9）、长度按 UTF-16 码元、扩展名必保。
  */
 import assert from "node:assert";
-import { isImageName, shortenName } from "../../src/domain/attachDisplay.ts";
+import os from "node:os";
+import path from "node:path";
+import { isAllowedImagePath, isImageName, shortenName } from "../../src/domain/attachDisplay.ts";
 
 let passed = 0;
 function check(name: string, actual: string, expected: string): void {
@@ -63,5 +65,38 @@ checkBool("双扩展名按末段", isImageName("shot.png.bak"), false);
 checkBool("png 出现在中间不算", isImageName("png.txt"), false);
 checkBool("无扩展名", isImageName("README"), false);
 checkBool("空串", isImageName(""), false);
+
+/* ── 第 6 组：isAllowedImagePath 两道闸（工单45 返修）──
+ * 闸① 扩展名必须是图片（vetted 也要过）；闸② 路径可信：tmp 下 `pi-attach-` 开头，或宿主放行集命中。
+ * 入参是**已 resolve** 的绝对路径（调用方口径，与 piCore 的 getImage 一致）。 */
+const tmpRoot = path.resolve(os.tmpdir());
+const sep = path.sep;
+const NONE: ReadonlySet<string> = new Set<string>();
+const tmpImg = path.join(tmpRoot, "pi-attach-1795400000000-shot.png");
+const trapImg = tmpRoot + "X" + sep + "pi-attach-1-shot.png"; // tmpdir 同前缀兄弟目录
+const wsImg = path.resolve("D:/work/proj/shot.png"); // 工作区真实图片路径（不在 tmp 下）
+const wsImgVetted: ReadonlySet<string> = new Set([wsImg]);
+const wsMd = path.resolve("D:/work/proj/notes.md");
+const wsMdVetted: ReadonlySet<string> = new Set([wsMd]);
+
+checkBool("tmp 下 pi-attach-x.png 放行", isAllowedImagePath(path.resolve(tmpImg), tmpRoot, NONE), true);
+checkBool("tmp 前缀陷阱 TempX\\pi-attach-x.png 拒", isAllowedImagePath(path.resolve(trapImg), tmpRoot, NONE), false);
+checkBool("tmp 下但非 pi-attach- 前缀拒", isAllowedImagePath(path.join(tmpRoot, "pi-img-1-x.png"), tmpRoot, NONE), false);
+checkBool("工作区图片路径 + 已 vetted 放行", isAllowedImagePath(wsImg, tmpRoot, wsImgVetted), true);
+checkBool("同一工作区路径未 vetted 拒", isAllowedImagePath(wsImg, tmpRoot, NONE), false);
+checkBool("vetted 但扩展名 .md 拒（附件≠图片）", isAllowedImagePath(wsMd, tmpRoot, wsMdVetted), false);
+checkBool("vetted 集里没有的其它路径拒", isAllowedImagePath(path.resolve("D:/work/proj/other.png"), tmpRoot, wsImgVetted), false);
+// `..` 穿越：折平后仍在 tmp 下 → 放行；折到 tmp 外 → 拒（一律先 resolve 再判，用例按此口径写）
+checkBool(
+  ".. 折回 tmp 内仍放行",
+  isAllowedImagePath(path.resolve(path.join(tmpRoot, "sub", "..", "pi-attach-1-a.png")), tmpRoot, NONE),
+  true
+);
+checkBool(
+  ".. 折到 tmp 外拒",
+  isAllowedImagePath(path.resolve(path.join(tmpRoot, "..", "pi-attach-1-a.png")), tmpRoot, NONE),
+  false
+);
+checkBool("空串拒", isAllowedImagePath("", tmpRoot, new Set([""])), false);
 
 console.log(`imageAttach 口径用例：${passed}/${passed} 全过 ✅`);

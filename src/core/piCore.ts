@@ -37,6 +37,7 @@ import { estimateContextBreakdown } from "../domain/ctxBreakdown";
 import { buildUsage, deriveUnitPrices } from "../domain/usageTotals";
 import { estimateCost, parsePriceTable, type PriceTable } from "../domain/priceTable";
 import { samePath } from "../domain/pathKey";
+import { isAllowedImagePath } from "../domain/attachDisplay";
 import { readLedgerRows } from "./subagentLedger";
 import { messageFromSessionEntry } from "../domain/sessionEntry";
 import { scanJsonlPrefix } from "../domain/jsonlPrefix";
@@ -354,6 +355,14 @@ export class PiCore {
    *  为什么必须缓存：整页重绘（uiState 快照/切历史）会把同一条气泡的缩略图重画一遍，
    *  每次重绘都读一次盘 = 白白把几 MB 图片 reinject 进 webview。上限 30 条 FIFO。 */
   private imageDataCache = new Map<string, string>();
+  /** 工单45 返修：宿主亲手下发给 webview 的附件路径（`path.resolve` 后的绝对路径）。
+   *  上传菜单/资源管理器拖入给的是用户真实 fsPath，不在 `os.tmpdir()` 下，只用 tmp 前缀
+   *  白名单取图必被拒 → 气泡只能降级成胶囊（用户要的是缩略图）。所以加这道「放行集」：
+   *  只有宿主自己的三个下发入口写它（`attachUri` / `attachFile` / panel 上传菜单），
+   *  **webview 传来的任意路径永远进不了这个集合**——宽窄就卡在「宿主给过 webview」这一层。
+   *  上限 200 条 FIFO：路径只是字符串，但长会话会累积；超了淘汰最老的（最老的气泡缩略图
+   *  退化成胶囊，可重发；内存无上限不可接受）。 */
+  private vettedAttachPaths = new Set<string>();
   /** 工单七 run 边界回调：核心只产中性事件，adapter 拿它做 git 快照/比对。
    *  可为 null（宿主未接时收集照常、事件丢弃） */
   onRunStart: (() => void) | null = null;
@@ -429,6 +438,28 @@ export class PiCore {
   /** adapter 监听编辑器选区后注入代码上下文（选区 → 选中行；无选区 → 整个文件） */
   setCodeContext(ctx: { name: string; rel: string; range: string; text: string } | null): void {
     this.codeCtx = ctx;
+  }
+
+  /** 登记「宿主亲手发给 webview 的附件路径」（`getImage` 白名单第二道闸的入口）。
+   *
+   *  只允许宿主侧调用：`attachUri` / `attachFile` / panel 上传菜单三处。**绝不能吃 webview
+   *  传来的路径**——那等于白名单消失（webview 能要求宿主把任意文件读成 data URI）。
+   *  一律 `path.resolve` 后再存：调用方给的可能是 fsPath 原样、也可能是带 `..` 的，
+   *  存之前折平才能跟 `getImage` 的 `path.resolve(raw)` 对得上（口径见 attachDisplay）。
+   *  上限 200 条 FIFO（最老的先淘汰：只是气泡缩略图退化成胶囊，可重发）。
+   */
+  vouchAttachPaths(paths: string[]): void {
+    for (const p of paths || []) {
+      if (typeof p !== "string" || !p) continue;
+      let abs = "";
+      try { abs = path.resolve(p); } catch { continue; }
+      if (!abs) continue;
+      this.vettedAttachPaths.add(abs);
+      if (this.vettedAttachPaths.size > 200) {
+        const first = this.vettedAttachPaths.values().next().value;
+        if (first !== undefined) this.vettedAttachPaths.delete(first);
+      }
+    }
   }
 
   /** 权限模式徽标文本：mode.json 是磁盘全局态（pi 每次 tool_call 重读，用户实测跨页签
@@ -1291,6 +1322,7 @@ export class PiCore {
           const digest = createHash("md5").update(buf).digest("hex");
           const dup = this.byteAttachCache.get(digest);
           if (dup) {
+            this.vouchAttachPaths([dup]);
             this.post({ type: "addFiles", files: [{ name: String(m.name || "file"), path: dup }] });
             break;
           }
@@ -1304,6 +1336,7 @@ export class PiCore {
               const first = this.byteAttachCache.keys().next().value;
               if (first !== undefined) this.byteAttachCache.delete(first);
             }
+            this.vouchAttachPaths([tmp]);
             this.post({ type: "addFiles", files: [{ name: safeName, path: tmp }] });
           } catch (err: any) {
             this.post({ type: "notice", text: this.L.attachTempFail + String(err?.message ?? err).slice(0, 120) });
@@ -1316,6 +1349,7 @@ export class PiCore {
           const tmp = path.join(os.tmpdir(), "pi-attach-" + Date.now() + "-" + safeName);
           try {
             fs.writeFileSync(tmp, buf);
+            this.vouchAttachPaths([tmp]);
             this.post({ type: "addFiles", files: [{ name: safeName, path: tmp }] });
           } catch (err: any) {
             this.post({ type: "notice", text: this.L.attachTempFail + String(err?.message ?? err).slice(0, 120) });
@@ -1326,7 +1360,12 @@ export class PiCore {
         // VS Code 资源管理器拖入：URI 转 fsPath 后走同一条 addFiles 回发
         if (Array.isArray(m.uris) && m.uris.length) {
           const files = await this.ui.resolveUris(m.uris);
-          if (files.length) this.post({ type: "addFiles", files });
+          if (files.length) {
+            // 宿主亲手把路径下发给 webview → 登记进「按路径取图」放行集（否则这些工作区
+            // 图片气泡永远只有胶囊）。必须在下发之前登记：webview 收到后可能立刻发 getImage
+            this.vouchAttachPaths(files.map((f) => f.path));
+            this.post({ type: "addFiles", files });
+          }
         }
         break;
       case "pickMode":
@@ -1525,17 +1564,18 @@ export class PiCore {
       }
       case "getImage": {
         // 工单45：气泡缩略图按路径取图（jsonl 里只存路径，图在宿主读盘后才到 webview）。
-        // ★ 安全白名单（硬约束）：只读 `os.tmpdir()` 下、basename 以 `pi-attach-` 开头的文件。
-        //   没有它，webview 侧任何一段脚本都能要求宿主把任意路径的文件读成 data URI 再取回。
+        // ★ 安全白名单（硬约束，两道闸见 domain/attachDisplay.ts 的 isAllowedImagePath）：
+        //   ① 扩展名必须是图片；② 要么是 `os.tmpdir()` 下 `pi-attach-` 开头的自己落的临时文件，
+        //   要么在「宿主亲手发给 webview 的附件路径」放行集里（工单45 返修：上传菜单/资源管理器
+        //   拖入给的是真实工作区 fsPath，不在 tmp 下，不放开就永远没有缩略图）。
+        //   webview 传来的任意路径进不了放行集，所以宽窄卡在「宿主给过 webview」这一层。
         //   不解释拒因（白名单是边界，回原因=给探测者一份地图），webview 降级成胶囊
         const reqId = String(m.reqId || "");
         const raw = String(m.path || "");
         let resolved = "";
         try { resolved = raw ? path.resolve(raw) : ""; } catch { resolved = ""; }
         const tmpRoot = path.resolve(os.tmpdir());
-        const inTmp = !!resolved && resolved.startsWith(tmpRoot + path.sep);
-        const base = resolved ? path.basename(resolved) : "";
-        if (!inTmp || !base.startsWith("pi-attach-")) {
+        if (!isAllowedImagePath(resolved, tmpRoot, this.vettedAttachPaths)) {
           this.post({ type: "imageData", reqId, path: raw, ok: false });
           break;
         }
