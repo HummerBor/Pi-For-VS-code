@@ -32,7 +32,6 @@ import { Type } from "typebox";
 import { type AgentConfig, type AgentScope, discoverAgents } from "./agents.ts";
 import { cleanDisplayName, resolveRunNames } from "./names.ts";
 import {
-	autoPruneRuns,
 	classifyDeath,
 	markRun,
 	pruneRuns,
@@ -647,8 +646,8 @@ const asyncRuns = new Map<string, AsyncRun>();
 // 启动对账（P0-3 台账，2026-10-30）：孤儿收尸。教训：内存注册表重启蒸发后「列表状态全没」，
 // 台账是跨重启真值。（v24 起句柄是 uuid 派生，不再需要「序号续接」那一套）
 reconcileRuns();
-// 清理（2026-11-26）：对账之后顺手回收过期的子会话目录（只删转录、台账保留、静默）
-autoPruneRuns();
+// 【不做自动清理 2026-11-26 用户明令】子 agent 的会话 jsonl 从来没允许删过：
+// 那正是 pi「会话列表」里那几行的来源。清理只能是人工动作（subagent_prune，默认 dry-run）。
 let reqSeq = 0;
 const ASYNC_MESSAGE_TAIL = 20; // entry 落 session 文件，messages 只带尾窗防 O(n²) 膨胀（注册表保全量）
 

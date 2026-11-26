@@ -203,8 +203,9 @@ export function reconcileRuns(): void {
 //   1. **只回收终态**（completed/failed/killed/orphaned）。running/orphaned-但子还活着 一律不碰。
 //   2. **只删会话目录，不删台账**：台账 2KB，是「这一单跑过」的账；转录（jsonl，占 99.9% 空间）
 //      过保留期就删，台账打 `pruned:true`，浮窗里那行还在（点开提示已归档，不是凭空消失）。
-//   3. **默认 dry-run**：函数默认不改盘，只有 `dryRun:false` 才真删；启动时那次自动清理
-//      也走同一个函数（保留期默认 7 天，可用环境变量 SUBAGENT_KEEP_DAYS 覆盖）。
+//   3. **只能人工跑 + 默认 dry-run**：没有任何启动/定时自动调用（2026-11-26 用户明令：
+//      「子 agent jsonl 从来没允许删过」）。
+//   4. **默认只删 frames.jsonl**（v27 起停写、界面不读）；删会话转录必须显式 what:"sessions"。
 
 export interface PruneOptions {
 	/** 保留天数（终态 startedAt 早于 now - keepDays 才回收）。默认 7 */
@@ -329,24 +330,3 @@ export function pruneRuns(opts: PruneOptions = {}): PruneResult {
 	return result;
 }
 
-/**
- * 启动时自动清一次（静默）。
- * 【2026-11-26 收紧，用户问「你为啥要删」之后的定稿】自动清理**只删 frames.jsonl**：
- *   - 它是 v27 之前的历史产物，现在没有代码写它，pi 的会话列表也 filter 掉它 → 删了界面零变化；
- *   - **会话转录一个字都不自动删**：那正是用户在 pi 会话列表里翻子 agent 干过什么的东西。
- * 要删会话转录只能人工调 subagent_prune（what:"sessions"），并显式 dryRun:false。
- */
-export function autoPruneRuns(): void {
-	try {
-		const raw = process.env.SUBAGENT_KEEP_DAYS;
-		const keepDays = raw === undefined ? 1 : Number(raw);
-		if (!Number.isFinite(keepDays) || keepDays <= 0) return;
-		const r = pruneRuns({ keepDays, dryRun: false, what: "frames" });
-		if (r.handles.length > 0) {
-			// 只写一行日志：清理是背景动作，不许刷屏、不许阻塞启动
-			console.error(`[subagent] pruned ${r.handles.length} run dirs (>${keepDays}d), freed ${(r.freedBytes / 1048576).toFixed(1)}MB`);
-		}
-	} catch {
-		/* 清理失败不影响派单 */
-	}
-}
