@@ -322,3 +322,16 @@
 - **真机项②改判**：重开会话仍出缩略图——粘贴/OS 拖入 + **上传菜单选的工作区内图片**两类成立。
 - **残留（可接受，无需拍板，写明即可）**：**工作区之外**的图片（如桌面截图经上传菜单选的）在重启后仍
   只有胶囊，当次会话内正常。详见 `.pi/reports/REPORT-t45.md` 第十节。
+
+### 工单45 返修3（插队气泡丢缩略图）✅ 已修 — `7ccc595`
+
+- **改动面（3 个文件，只增不改）**：`protocol.ts` 给 `QueuedAddMsg`/`QueuedDeliveredMsg` 增可选
+  `attachNames`/`attachPaths`；`piCore.ts` 的 `queued` 记录入队时快照这两字段，三处 `queuedDelivered`
+  post（历史转正 / 队列变短转正 / 取回收口）与 `queuedAdd` post 从记录透传；`sessionView.ts`
+  `queuedDelivered` 分支 `addUser` 补第 6/7 参（与 `user` 帧同形）。排队条 UI、`user` 帧、
+  `queuedRetrieved` 语义均未动。
+- **验证**：`npm run compile` EXIT=0；`test:attach` 42/42、`test:html` OK、`test:changespage` 10 passed；
+  两条 grep 守卫（三处 `queuedDelivered` 带 `attachPaths`、`sessionView` 的 `addUser(` 7 实参）已贴报告。
+- **只报不修（请裁决）**：`retrieveQueued` 重投首项走 `sendPromptCore(first.sentText, …)` 未传
+  `attachNames/attachPaths`（记录里已有，透传一行即可）——同款病灶，属取回语义边界。
+  `retryFromLast` 只填编辑框、整页重绘走正文路径反推，均非病灶。详见 `.pi/reports/REPORT-t45.md` 返修3 节。
