@@ -410,6 +410,10 @@ export interface QueuedAddMsg {
   imageCount: number;
   fileCount?: number;
   codeInfo?: string;
+  /** 工单45 返修3：插队气泡要按路径取图，否则只能画名字胶囊（排队条不用，随帧透传备查） */
+  attachNames?: string[];
+  /** 工单45 返修3：同上——只增不改，老 webview 忽略未知字段 */
+  attachPaths?: { name: string; path: string }[];
 }
 /** 工单十八：uiState.queued 的项 payload（同 QueuedAddMsg 形状但无判别 type——
  *  原子快照里它是嵌套数据不是独立消息） */
@@ -427,6 +431,11 @@ export interface QueuedDeliveredMsg {
   text: string;
   imageCount: number;
   codeInfo?: string;
+  /** 工单45 返修3：插队气泡要按路径取图，否则只能画名字胶囊。
+   *  值取自队列记录（入队时记下的附件快照），不现取发送参数 */
+  attachNames?: string[];
+  /** 工单45 返修3：同上——webview 按 name→path 发 getImage 画缩略图 */
+  attachPaths?: { name: string; path: string }[];
 }
 export interface QueuedClearMsg {
   type: "queuedClear";

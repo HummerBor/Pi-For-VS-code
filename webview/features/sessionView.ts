@@ -600,7 +600,9 @@ export function initSessionView(deps: SessionViewDeps): SessionViewApi {
     else if (m.type === 'compacting') setCompacting(m.value);
     else if (m.type === 'mode') { modeText = m.text || ''; renderStatus(); }
     else if (m.type === 'queuedAdd') addQueued(m);
-    else if (m.type === 'queuedDelivered') { removeQueued(m.qid); if (m.show) addUser(m.text, m.imageCount, m.codeInfo); }
+    // 工单45 返修3：插队气泡与 user 帧同形传附件（此时 m.attachPaths 为老 webview/老宿主时常 undefined，
+    // addUser 内部有 `if (extraPaths)` 保护，不传就是原来的 @名 胶囊）
+    else if (m.type === 'queuedDelivered') { removeQueued(m.qid); if (m.show) addUser(m.text, m.imageCount, m.codeInfo, undefined, undefined, m.attachNames, m.attachPaths); }
     else if (m.type === 'queuedClear') { queuedItems = []; queuebarEl.innerHTML = ''; }
     else if (m.type === 'queuedRemove') removeQueued(m.qid); // 工单十八补刀：乐观入队失败回滚单条
     else if (m.type === 'queuedRetrieved') {

@@ -172,7 +172,9 @@ export class PiCore {
   /** 排队镜像（插件自己发过的插队消息）。kind = pi 队列归属（工单十六）：插件链路入队一律
    *  streamingBehavior:"steer"（见 sendPromptCore），发送时即知类型，不靠 queue_update 对账猜；
    *  取回重排队时按原类型走 steer()/followUp() */
-  private queued: { qid: string; sentText: string; text: string; imageCount: number; codeInfo?: string; kind: "steer" | "followUp" }[] = [];
+  private queued: { qid: string; sentText: string; text: string; imageCount: number; codeInfo?: string; kind: "steer" | "followUp";
+    /** 工单45 返修3：入队时记下附件快照——转正成气泡时才能按路径取图画缩略图（否则只剩 @名 胶囊） */
+    attachNames?: string[]; attachPaths?: { name: string; path: string }[] }[] = [];
   /** 最近一次已知会话名/文件（用于自动命名判断） */
   private lastSessionName: string | null = null;
   /** 命令式应答标记：发出 prompt 后未等到 agent_start 前为 true（用于清除乐观 busy/免误导性中断提示） */
@@ -1721,8 +1723,8 @@ export class PiCore {
       queuedQid = qid; // 工单十八补刀：失败回滚要定位本条（乐观入队 pi 侧可能没收到）
       // kind 记账（工单十六）：插件链路插队一律走 streamingBehavior:"steer"（见下方 client.prompt），
       // 归属发送时即知，不靠 queue_update 对账猜
-      this.queued.push({ qid, sentText: text, text: displayText, imageCount: 0, codeInfo, kind: "steer" });
-      this.post({ type: "queuedAdd", qid, text: displayText, imageCount: 0, fileCount: opts?.fileCount ?? 0, codeInfo });
+      this.queued.push({ qid, sentText: text, text: displayText, imageCount: 0, codeInfo, kind: "steer", attachNames, attachPaths });
+      this.post({ type: "queuedAdd", qid, text: displayText, imageCount: 0, fileCount: opts?.fileCount ?? 0, codeInfo, attachNames, attachPaths });
     } else {
       // 工单31：乐观回显（webview→宿主同回合二次传递，本地 postMessage 非网络通道）。
       // 工单45：不再传 base64（images），改传图片附件的 名字→路径（attachPaths）——
@@ -1903,7 +1905,7 @@ export class PiCore {
             if (stillQueued.includes(item.sentText) || !histTexts.some((t: string) => t.includes(item.sentText))) {
               waiting.push(item);
             } else {
-              this.post({ type: "queuedDelivered", qid: item.qid, show: true, text: item.text, imageCount: item.imageCount, codeInfo: item.codeInfo });
+              this.post({ type: "queuedDelivered", qid: item.qid, show: true, text: item.text, imageCount: item.imageCount, codeInfo: item.codeInfo, attachNames: item.attachNames, attachPaths: item.attachPaths });
             }
           }
           this.queued = waiting;
@@ -2747,6 +2749,9 @@ export class PiCore {
             text: q.text,
             imageCount: q.imageCount,
             codeInfo: q.codeInfo,
+            // 工单45 返修3：附件随队列记录透传，气泡当场出缩略图（不靠 70s 后整页重绘）
+            attachNames: q.attachNames,
+            attachPaths: q.attachPaths,
           });
         } else {
           remaining.push(q);
@@ -3173,6 +3178,9 @@ export class PiCore {
               text: q.text,
               imageCount: q.imageCount,
               codeInfo: q.codeInfo,
+              // 工单45 返修3：同上——steer 被取走时也要带上附件快照
+              attachNames: q.attachNames,
+              attachPaths: q.attachPaths,
             });
           }
         }
