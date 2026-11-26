@@ -1885,7 +1885,12 @@ export class PiCore {
           // 先把首项从镜像摘掉再发：它走正式 prompt 链路（乐观 user 气泡已发），留在镜像里
           // 会被 agent_start 的 deliverQueuedInHistory 再转正一次（重复气泡）
           this.queued = this.queued.filter((y) => y.qid !== first.qid);
-          await this.sendPromptCore(first.sentText, first.text, first.text, { codeInfo: first.codeInfo });
+          // 工单45 返修4：重发必须带附件快照，否则 user 帧气泡又退回 @名 胶囊，要等整页重绘才出缩略图
+          await this.sendPromptCore(first.sentText, first.text, first.text, {
+            codeInfo: first.codeInfo,
+            attachNames: first.attachNames,
+            attachPaths: first.attachPaths,
+          });
           await requeue(kept.slice(1));
         }
       }

@@ -335,3 +335,6 @@
 - **只报不修（请裁决）**：`retrieveQueued` 重投首项走 `sendPromptCore(first.sentText, …)` 未传
   `attachNames/attachPaths`（记录里已有，透传一行即可）——同款病灶，属取回语义边界。
   `retryFromLast` 只填编辑框、整页重绘走正文路径反推，均非病灶。详见 `.pi/reports/REPORT-t45.md` 返修3 节。
+- **返修4（工单45 返修4，已修）**：`piCore.ts:1889` `retrieveQueued` 空闲重投首项补传 `attachNames/attachPaths`，
+  修「取回→重投」气泡退回 `@名` 胶囊。compile EXIT=0、`test:attach` 42/42、`test:changespage` 10 passed、
+  grep 守卫含 `attachPaths`。禁 `git add -A`，paths 直提。
