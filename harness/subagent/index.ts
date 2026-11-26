@@ -2049,15 +2049,26 @@ export default function (pi: ExtensionAPI) {
 
 	// ── 清理子 agent 旧会话（2026-11-26 用户实报「子agent的交接文档没被清理」）──
 	// 现状：sessions/subagents 到 11-26 已 1.6GB（world 一个项目 1.4GB），274 条台账一份没回收。
-	// 口径：只回收终态、只删转录不删台账、默认 dry-run。启动时 autoPruneRuns() 静默跑一次（7 天）。
+	// 口径（2026-11-26 定稿）：自动清理**只删 frames.jsonl**（v27 起停写、界面零变化）；
+	// 会话转录只在用户明确要求时手动删（what:"sessions"）——那是「在 pi 列表里翻子 agent 干过什么」的东西。
 	pi.registerTool({
 		name: "subagent_prune",
 		label: "Subagent Prune",
 		description:
-			"Reclaim disk from finished subagent runs: deletes their session transcripts older than keepDays (default 7). Terminal runs only (completed/failed/killed/orphaned); running is never touched. The ledger record stays, so the run still shows in the list, marked pruned. Default is a DRY RUN — it only reports what would be freed; pass dryRun:false to actually delete.",
+			"Reclaim disk from finished subagent runs older than keepDays (default 7). Terminal runs only (completed/failed/killed/orphaned); running is never touched. " +
+			"Default what:\"frames\" deletes only the obsolete frames.jsonl written before v27 (no UI change — the session list never showed it). " +
+			"what:\"sessions\" deletes the whole transcript directory, which REMOVES that run from pi's session list and makes its transcript unreadable — only do it when the user explicitly asks to delete subagent sessions. " +
+			"Ledger records always stay. Default is a DRY RUN — it only reports what would be freed; pass dryRun:false to actually delete."
 		parameters: Type.Object({
 			keepDays: Type.Optional(
-				Type.Number({ description: "Keep transcripts newer than this many days. Default 7.", default: 7 }),
+				Type.Number({ description: "Keep runs newer than this many days. Default 7.", default: 7 }),
+			),
+			what: Type.Optional(
+				StringEnum(["frames", "sessions"], {
+					description:
+						'Default "frames" = only delete obsolete frames.jsonl (invisible to the UI). "sessions" = delete transcripts too (they disappear from pi's session list).',
+					default: "frames",
+				}),
 			),
 			dryRun: Type.Optional(
 				Type.Boolean({ description: "Default true = only report. Set false to actually delete.", default: true }),
@@ -2066,11 +2077,13 @@ export default function (pi: ExtensionAPI) {
 		async execute(_toolCallId, params) {
 			const keepDays = typeof params.keepDays === "number" ? params.keepDays : 7;
 			const dryRun = params.dryRun !== false;
-			const r = pruneRuns({ keepDays, dryRun });
+			const what = params.what === "sessions" ? "sessions" : "frames";
+			const r = pruneRuns({ keepDays, dryRun, what });
 			const mb = (r.freedBytes / 1048576).toFixed(1);
+			const scope = what === "frames" ? "过期的 frames.jsonl（界面不读、v27 起已停写）" : "会话转录（该单会从 pi 会话列表里消失）";
 			const head = dryRun
-				? `[dry-run] 终态 ${r.checked} 单里 ${r.handles.length} 单超过 ${keepDays} 天，可省 ${mb}MB（未删）。`
-				: `已清理 ${r.handles.length} 单（>${keepDays} 天），省 ${mb}MB；台账保留，列表里仍可见（标已归档）。`;
+				? `[dry-run] 终态 ${r.checked} 单里 ${r.handles.length} 单有${scope}超过 ${keepDays} 天，可省 ${mb}MB（未删）。`
+				: `已清理 ${r.handles.length} 单的${scope}（>${keepDays} 天），省 ${mb}MB；台账保留。`;
 			const tail = r.alreadyGone > 0 ? `\n另有 ${r.alreadyGone} 单转录本就不在磁盘上（已标记）。` : "";
 			const list = r.handles.length > 0 ? `\n${r.handles.slice(0, 20).join(", ")}${r.handles.length > 20 ? " …" : ""}` : "";
 			const hint = dryRun ? "\n要真删就再调一次，带 dryRun:false。" : "";

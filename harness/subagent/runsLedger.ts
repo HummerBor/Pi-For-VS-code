@@ -209,6 +209,15 @@ export function reconcileRuns(): void {
 export interface PruneOptions {
 	/** 保留天数（终态 startedAt 早于 now - keepDays 才回收）。默认 7 */
 	keepDays?: number;
+	/**
+	 * 删什么（2026-11-26 改）：
+	 *  - "frames"（默认）：只删历史遗留的 frames.jsonl —— v27 起**已停写**，
+	 *    pi 的会话列表本来就把它排除在外（piCore/sessionCache 都 filter 掉），
+	 *    删了界面上一个字都不变，纯省盘。
+	 *  - "sessions"：删整个转录目录 —— 子 agent 在 pi 会话列表里的那几行也会消失，
+	 *    且再也点不开看它当时怎么干的。**只有用户明说「删会话」才用这个**。
+	 */
+	what?: "frames" | "sessions";
 	/** true = 只算不删（默认）；false = 真删 */
 	dryRun?: boolean;
 	/** 注入「现在」（测试用） */
@@ -218,6 +227,7 @@ export interface PruneOptions {
 export interface PruneResult {
 	dryRun: boolean;
 	keepDays: number;
+	what: "frames" | "sessions";
 	checked: number;
 	/** 被清理（或将被清理）的 handle */
 	handles: string[];
@@ -266,7 +276,8 @@ export function pruneRuns(opts: PruneOptions = {}): PruneResult {
 	const now = typeof opts.now === "number" ? opts.now : Date.now();
 	const cutoff = now - keepDays * 24 * 60 * 60 * 1000;
 
-	const result: PruneResult = { dryRun, keepDays, checked: 0, handles: [], freedBytes: 0, alreadyGone: 0 };
+	const what: "frames" | "sessions" = opts.what === "sessions" ? "sessions" : "frames";
+	const result: PruneResult = { dryRun, keepDays, what, checked: 0, handles: [], freedBytes: 0, alreadyGone: 0 };
 	let all: RunRecord[] = [];
 	try {
 		all = readAllRuns();
@@ -279,6 +290,25 @@ export function pruneRuns(opts: PruneOptions = {}): PruneResult {
 		const at = rec.endedAt || rec.startedAt || 0;
 		if (!at || at > cutoff) continue;
 		const dir = sessionDirOf(rec);
+		if (what === "frames") {
+			// 只删 frames.jsonl（v27 起停写、界面不读）：目录/会话/台账全不动
+			const frames = path.join(dir, "frames.jsonl");
+			let bytes = 0;
+			try {
+				bytes = fs.statSync(frames).size;
+			} catch {
+				continue; // 没有这个文件 = 无事可做（新单本来就不写）
+			}
+			result.handles.push(rec.handle);
+			result.freedBytes += bytes;
+			if (dryRun) continue;
+			try {
+				fs.rmSync(frames, { force: true });
+			} catch {
+				/* 占用/权限：下次再说 */
+			}
+			continue;
+		}
 		const bytes = dirSize(dir);
 		if (bytes === 0) {
 			// 目录已没了（上次清过/本来没落盘）：补打标记，别每次扫都算一遍
@@ -299,13 +329,19 @@ export function pruneRuns(opts: PruneOptions = {}): PruneResult {
 	return result;
 }
 
-/** 启动时自动清一次（静默；保留期默认 7 天，可 SUBAGENT_KEEP_DAYS 覆盖，设 0 关闭） */
+/**
+ * 启动时自动清一次（静默）。
+ * 【2026-11-26 收紧，用户问「你为啥要删」之后的定稿】自动清理**只删 frames.jsonl**：
+ *   - 它是 v27 之前的历史产物，现在没有代码写它，pi 的会话列表也 filter 掉它 → 删了界面零变化；
+ *   - **会话转录一个字都不自动删**：那正是用户在 pi 会话列表里翻子 agent 干过什么的东西。
+ * 要删会话转录只能人工调 subagent_prune（what:"sessions"），并显式 dryRun:false。
+ */
 export function autoPruneRuns(): void {
 	try {
 		const raw = process.env.SUBAGENT_KEEP_DAYS;
-		const keepDays = raw === undefined ? 7 : Number(raw);
+		const keepDays = raw === undefined ? 1 : Number(raw);
 		if (!Number.isFinite(keepDays) || keepDays <= 0) return;
-		const r = pruneRuns({ keepDays, dryRun: false });
+		const r = pruneRuns({ keepDays, dryRun: false, what: "frames" });
 		if (r.handles.length > 0) {
 			// 只写一行日志：清理是背景动作，不许刷屏、不许阻塞启动
 			console.error(`[subagent] pruned ${r.handles.length} run dirs (>${keepDays}d), freed ${(r.freedBytes / 1048576).toFixed(1)}MB`);

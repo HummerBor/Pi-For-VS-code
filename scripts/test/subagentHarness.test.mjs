@@ -110,19 +110,38 @@ const oldKilled = mkRun("sa-old-killed", "killed", 20);
 const oldRunning = mkRun("sa-old-running", "running", 20); // 老的但还在跑 → 不许动
 const newDone = mkRun("sa-new-done", "completed", 1);
 const oldNoDir = mkRun("sa-old-nodir", "failed", 40, false);
+// 老单同时有会话 jsonl 和 frames.jsonl（frames 是 v27 前写的，界面不读）
+const withFrames = mkRun("sa-old-frames", "completed", 20);
+const framesPath = path.join(withFrames, "frames.jsonl");
+fs.writeFileSync(framesPath, "f".repeat(5000));
 
-check("dry-run 只报不删（默认）", () => {
+check("默认 what=frames：只算 frames.jsonl，不碰会话转录", () => {
 	const r = pruneRuns({ keepDays: 7, now });
 	assert.equal(r.dryRun, true);
-	assert.deepEqual(r.handles.sort(), ["sa-old-done", "sa-old-killed"]);
-	assert.ok(r.freedBytes >= 2000, `freedBytes=${r.freedBytes}`);
+	assert.equal(r.what, "frames");
+	assert.deepEqual(r.handles, ["sa-old-frames"], "只应命中带 frames.jsonl 的那单");
+	assert.equal(r.freedBytes, 5000);
 	assert.ok(fs.existsSync(oldDone), "dry-run 不许删盘");
+	assert.ok(fs.existsSync(framesPath), "dry-run 不许删 frames");
 });
 
-check("真删：只删终态超期，running 与新单不动", () => {
+check("frames 模式真删：frames 没了，会话与台账都在", () => {
 	const r = pruneRuns({ keepDays: 7, dryRun: false, now });
+	assert.deepEqual(r.handles, ["sa-old-frames"]);
+	assert.ok(!fs.existsSync(framesPath), "frames.jsonl 应被删");
+	assert.ok(fs.existsSync(path.join(withFrames, "s.jsonl")), "会话转录必须留着（pi 会话列表靠它）");
+	assert.ok(fs.existsSync(path.join(tmpRoot, "sessions", "subagents", "runs", "sa-old-frames.json")), "台账留着");
+});
+
+check("frames 模式幂等：第二次没东西可删", () => {
+	const r = pruneRuns({ keepDays: 7, dryRun: false, now });
+	assert.deepEqual(r.handles, []);
+});
+
+check("what=sessions：只删终态超期，running 与新单不动", () => {
+	const r = pruneRuns({ keepDays: 7, dryRun: false, now, what: "sessions" });
 	assert.equal(r.dryRun, false);
-	assert.deepEqual(r.handles.sort(), ["sa-old-done", "sa-old-killed"]);
+	assert.deepEqual(r.handles.sort(), ["sa-old-done", "sa-old-frames", "sa-old-killed"]);
 	assert.ok(!fs.existsSync(oldDone), "老 completed 应被删");
 	assert.ok(!fs.existsSync(oldKilled), "老 killed 应被删");
 	assert.ok(fs.existsSync(oldRunning), "running 绝对不许删");
@@ -137,8 +156,8 @@ check("台账保留并打 pruned 标记（列表里那行还在）", () => {
 	assert.equal(rec.status, "completed");
 });
 
-check("重复清理幂等（已 pruned/目录已没 → 不再算进 handles）", () => {
-	const r = pruneRuns({ keepDays: 7, dryRun: false, now });
+check("repeat(sessions) 幂等（已 pruned/目录已没 → 不再算进 handles）", () => {
+	const r = pruneRuns({ keepDays: 7, dryRun: false, now, what: "sessions" });
 	assert.deepEqual(r.handles, []);
 	assert.equal(r.alreadyGone >= 2, true);
 });
