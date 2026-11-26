@@ -30,9 +30,12 @@ import {
 import { Container, Markdown, Spacer, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { type AgentConfig, type AgentScope, discoverAgents } from "./agents.ts";
+import { cleanDisplayName, resolveRunNames } from "./names.ts";
 import {
+	autoPruneRuns,
 	classifyDeath,
 	markRun,
+	pruneRuns,
 	readAllRuns,
 	reconcileRuns,
 	runDirFor,
@@ -50,29 +53,12 @@ const PER_TASK_OUTPUT_CAP = 50 * 1024;
  *  就没有这几只工具，与主会话零共享逻辑——主会话那条路一行都没动，不存在「改这里
  *  把主会话写坏」的面。清单要跟本扩展注册的五个工具名同步（改名就改这里）。
  *  （pi 文档 cli.md：--exclude-tools 对内置与扩展工具一视同仁） */
-const CHILD_EXCLUDE_TOOLS = "subagent,subagent_list,subagent_collect,subagent_steer,subagent_kill";
+const CHILD_EXCLUDE_TOOLS =
+	"subagent,subagent_list,subagent_collect,subagent_steer,subagent_kill,subagent_prune";
 
-/** 职务中文名（2026-11-02 用户拍板「职务 + 随机名字」）：pi 注册分类是英文的
- *  worker/planner/...，展示层要中文职务 —— 一层映射，不碰 pi 注册表。
- *  未注册名（调用方自取的名字）本身就当职务用，不再二次翻译。 */
-const DUTY_LABELS: Record<string, string> = {
-	worker: "工程师",
-	planner: "规划师",
-	researcher: "研究员",
-	reviewer: "审阅者",
-	scout: "侦察兵",
-};
-
-/** 随机代号池（中文两字，有画面感、不易混）：同职务多单并行时靠它区分。
- *  只在本单派发时取一次并写进 run/会话名——重载/重放读的是已落盘的值，不会耍名字。 */
-const CODENAMES = [
-	"云雀", "青松", "白鹭", "墨竹", "赤狸", "星野", "寒山", "听雨", "望月", "微澜",
-	"长风", "初雪", "孤舟", "远山", "流萤", "惊蛰", "空谷", "青岚", "栖梧", "拾光",
-];
-
-/** 展示名 = 职务 · 随机代号（如「工程师 · 云雀」）。
- *  同时用于：details/台账的 agent 字段（浮窗行）、pi 会话名（--name，页签标题与
- *  pi 原生 Resume 列表）、子 agent 自己的自述。 */
+/** 职务中文名 / 随机代号池 / 名字合成全在 `names.ts`（纯函数，可单测）。
+ *  2026-11-26 用户实报「子agent原来都有名字 现在为啥没了」的修法：
+ *  代号永不由调用方决定，调用方传的 `name` 只当 label（见 names.ts 头三条契约）。 */
 /** 句柄（v24，2026-11-19 用户拍板「之后的都换 uuid」）：sa-<8 位十六进制>（uuid 前 8 位）。
  *  不再自增序号——序号在双开 VS Code / 多机合并时会撞号（历史症状：浮窗双胞胎行、台账串档）。
  *  保留 `sa-` 前缀是为了目录可读（subagents/<slug>/sa-3f9a2c71）与人能照抄；
@@ -81,19 +67,6 @@ function newHandle(): string {
 	return `sa-${randomUUID().replace(/-/g, "").slice(0, 8)}`;
 }
 
-/** 父给的名字清洗（v24）：单行、去控制字符、截 40 字。空串 = 没给 → 调用方回落随机代号。
- *  为什么要给父这个口子：随机代号（工程师 · 青松/云雀）听着乱，父 agent 往往知道这单要干什么，
- *  让它自己取「审阅者 · 微澜」比随机强；不传也能跑（旧行为不变）。 */
-function cleanDisplayName(raw: unknown): string {
-	const flat = String(raw ?? "").replace(/[\x00-\x1f\x7f]/g, " ").replace(/\s+/g, " ").trim();
-	return Array.from(flat).slice(0, 40).join("");
-}
-
-function displayAgentName(agentName: string): string {
-	const duty = DUTY_LABELS[agentName] ?? agentName;
-	const code = CODENAMES[Math.floor(Math.random() * CODENAMES.length)];
-	return `${duty} · ${code}`;
-}
 
 /** 子会话可读名（展示名：任务摘要）：写进 pi 的 session_info.name（CLI --name）。
  *  2026-11-02 用户实测痛点：子会话没有名字时，面板标签只能 fallback 成文件名时间戳
@@ -401,9 +374,11 @@ async function runSingleAgent(
 ): Promise<SingleResult> {
 	const registered = agents.find((a) => a.name === agentName);
 	const agent = registered ?? agents.find((a) => a.name === "worker");
-	// 展示名 = 职务 · 随机代号（2026-11-02 用户拍板）：不论是否注册都用它当 agent 字段/
-	// 会话名，浮窗行与页签一眼能区分同职务的多单。原始分类仍走 agent 定义（下文 agent.tools 等）
-	const displayName = cleanDisplayName(preferredName) || displayAgentName(agentName);
+	// 名字（2026-11-26 改契约，见 names.ts 头）：`codeName`=「职务 · 代号」永不由调用方决定；
+	// 调用方传的 name 只当 label（任务名），显示为「代号 — 任务名」。
+	// 旧行为（传了 name 就顶掉代号）导致同职务多单全叫「施工 · 工单45 返修N」，用户认不出。
+	const names = resolveRunNames(agentName, preferredName);
+	const displayName = names.codeName;
 
 	if (!agent) {
 		const available = agents.map((a) => `"${a.name}"`).join(", ") || "none";
@@ -498,6 +473,8 @@ async function runSingleAgent(
 				writeRecord({
 					handle,
 					agent: displayName,
+					codeName: names.codeName,
+					label: names.label,
 					model,
 					task,
 					cwd: cwd ?? defaultCwd,
@@ -632,6 +609,10 @@ async function runSingleAgent(
 interface AsyncRun {
 	handle: string;
 	agent: string;
+	/** 代号（职务 · 代号，names.ts 决定）；台账里 `agent` 已等于它，本字段供显示层区分 */
+	codeName?: string;
+	/** 调用方传的 name（任务名等）；只做显示补充，不替代代号 */
+	label?: string;
 	agentSource: "user" | "project" | "built-in" | "unknown";
 	agentScope: AgentScope;
 	task: string;
@@ -666,6 +647,8 @@ const asyncRuns = new Map<string, AsyncRun>();
 // 启动对账（P0-3 台账，2026-10-30）：孤儿收尸。教训：内存注册表重启蒸发后「列表状态全没」，
 // 台账是跨重启真值。（v24 起句柄是 uuid 派生，不再需要「序号续接」那一套）
 reconcileRuns();
+// 清理（2026-11-26）：对账之后顺手回收过期的子会话目录（只删转录、台账保留、静默）
+autoPruneRuns();
 let reqSeq = 0;
 const ASYNC_MESSAGE_TAIL = 20; // entry 落 session 文件，messages 只带尾窗防 O(n²) 膨胀（注册表保全量）
 
@@ -770,6 +753,8 @@ function startAsyncRun(
 		writeRecord({
 			handle: run.handle,
 			agent: run.agent,
+			codeName: run.codeName,
+			label: run.label,
 			model: run.model,
 			task: run.task,
 			cwd: opts.cwd,
@@ -1191,8 +1176,8 @@ const SubagentParams = Type.Object({
 	async: Type.Optional(
 		Type.Boolean({
 			description:
-				"Fire-and-forget dispatch (single mode only): returns a handle immediately, the agent runs in the background and reports back when done. Use subagent_list/subagent_collect/subagent_steer/subagent_kill to manage it. After dispatching, do NOT poll or wait (no sleep loops) — end your turn and the completion message will start a new one.",
-				default: false,
+				"Background dispatch (single mode only). **Default true** — the call returns a handle immediately, the agent runs in the background and reports back when done, so the main session is NOT blocked. Set async:false ONLY when the user is waiting for this one result inline. After dispatching, do NOT poll or wait (no sleep loops, no subagent_list loops) — end your turn and the completion message will start a new one.",
+				default: true,
 		}),
 	),
 });
@@ -1206,7 +1191,8 @@ export default function (pi: ExtensionAPI) {
 			"Modes: single (agent + task), parallel (tasks array), chain (sequential with {previous} placeholder).",
 			// v24（2026-11-19 用户拍板）：父给子取名——随机代号听着乱，父往往知道这单干什么
 			"Each item accepts an optional name (e.g. \"审阅者 · 微澜\") shown in the run list, session title and ledger; pick a 职务 · 姓名 yourself so concurrent runs stay distinguishable. Omit it and a random codename is used.",
-			"MODE SELECTION (default false = sync, waits and returns the result): use async:true when the user asks for background/parallel-with-conversation/non-blocking dispatch (e.g. 后台跑/同时去/别堵着会话/边聊边干); keep sync when they just want a task done and expect the result in this conversation.",
+			"BLOCKING POLICY (user rule 2026-11-26: 使用子 agent 不能阻碍主 agent): single-mode dispatch is BACKGROUND BY DEFAULT — you get a handle back immediately and the main session keeps working. Only pass async:false when the user is sitting there waiting for this one result inside this turn. Parallel (tasks) and chain modes are inherently in-turn.",
+			"`name` is a display hint only: every run always gets a 职务 · 代号 (e.g. 「施工 · 微澜」), and your name is shown as the task label (「施工 · 微澜 — 工单45 返修4」). Do not try to encode the role into name — omit it and the codename still appears.",
 			"async (single mode only) returns a handle immediately — the main session stays free; progress auto-reports and results are pushed back when done. Manage with subagent_list / subagent_collect / subagent_steer / subagent_kill.",
 			// 【不要轮询（2026-11-13 用户截图实测：主 agent 靠 `sleep 150` 硬等后台单）】
 			// 完成回传走 followUp，而 followUp 只在**回合边界**送达：轮询不但不早，反而把回传
@@ -1286,7 +1272,11 @@ export default function (pi: ExtensionAPI) {
 			}
 
 			// ── A2：异步派发（single 模式专用）——立即返回句柄，子进程后台跑，不绑主回合 signal ──
-			if (params.async) {
+			// 【2026-11-26 用户实报「使用子 agent 不能阻碍主 agent」】默认改成**后台**：
+			// 之前 default:false = 同步等，只要忘传 async 就把主会话占满一整个回合。
+			// 现在：single 模式不传 async → 后台；只有显式 async:false 才同步。
+			const wantAsync = params.async === undefined ? hasSingle && !hasChain && !hasTasks : params.async === true;
+			if (wantAsync) {
 				if (hasChain || hasTasks || !hasSingle) {
 					return {
 						content: [{ type: "text", text: "async: true 仅支持 single 模式（agent + task）。" }],
@@ -1307,7 +1297,8 @@ export default function (pi: ExtensionAPI) {
 				}
 				// 展示名 = 职务 · 随机代号（同 runSingleAgent 处注释）：本单派发时取一次，
 				// 写进 run/result/会话名——台账与帧都落这个值，重载后不会变
-				const displayName = cleanDisplayName(params.name) || displayAgentName(requestedName);
+				const names = resolveRunNames(requestedName, params.name);
+				const displayName = names.codeName;
 				const handle = newHandle();
 				// 【TDZ 修复 2026-11-03】本单会话目录必须在下面 run 字面量之前算：v8 按项目分桶重构
 				// 把 `const runDir` 挪到了字面量之后，而字面量里要 `runDir`——async 派单 100% 抛
@@ -1318,6 +1309,8 @@ export default function (pi: ExtensionAPI) {
 				const run: AsyncRun = {
 					handle,
 					agent: displayName,
+					codeName: names.codeName,
+					label: names.label,
 					agentSource: agent.source,
 					agentScope,
 					task: params.task!,
@@ -2052,6 +2045,37 @@ export default function (pi: ExtensionAPI) {
 				"but pi only drains it when you have no tool calls left — so sleeping makes you later, not earlier. " +
 				"End your turn (or do other work now).",
 		};
+	});
+
+	// ── 清理子 agent 旧会话（2026-11-26 用户实报「子agent的交接文档没被清理」）──
+	// 现状：sessions/subagents 到 11-26 已 1.6GB（world 一个项目 1.4GB），274 条台账一份没回收。
+	// 口径：只回收终态、只删转录不删台账、默认 dry-run。启动时 autoPruneRuns() 静默跑一次（7 天）。
+	pi.registerTool({
+		name: "subagent_prune",
+		label: "Subagent Prune",
+		description:
+			"Reclaim disk from finished subagent runs: deletes their session transcripts older than keepDays (default 7). Terminal runs only (completed/failed/killed/orphaned); running is never touched. The ledger record stays, so the run still shows in the list, marked pruned. Default is a DRY RUN — it only reports what would be freed; pass dryRun:false to actually delete.",
+		parameters: Type.Object({
+			keepDays: Type.Optional(
+				Type.Number({ description: "Keep transcripts newer than this many days. Default 7.", default: 7 }),
+			),
+			dryRun: Type.Optional(
+				Type.Boolean({ description: "Default true = only report. Set false to actually delete.", default: true }),
+			),
+		}),
+		async execute(_toolCallId, params) {
+			const keepDays = typeof params.keepDays === "number" ? params.keepDays : 7;
+			const dryRun = params.dryRun !== false;
+			const r = pruneRuns({ keepDays, dryRun });
+			const mb = (r.freedBytes / 1048576).toFixed(1);
+			const head = dryRun
+				? `[dry-run] 终态 ${r.checked} 单里 ${r.handles.length} 单超过 ${keepDays} 天，可省 ${mb}MB（未删）。`
+				: `已清理 ${r.handles.length} 单（>${keepDays} 天），省 ${mb}MB；台账保留，列表里仍可见（标已归档）。`;
+			const tail = r.alreadyGone > 0 ? `\n另有 ${r.alreadyGone} 单转录本就不在磁盘上（已标记）。` : "";
+			const list = r.handles.length > 0 ? `\n${r.handles.slice(0, 20).join(", ")}${r.handles.length > 20 ? " …" : ""}` : "";
+			const hint = dryRun ? "\n要真删就再调一次，带 dryRun:false。" : "";
+			return { content: [{ type: "text", text: head + tail + list + hint }] };
+		},
 	});
 
 	// 会话关闭不杀后台子进程（2026-10-30 需求文档 P0-3「父会话关闭不杀子进程」拍板）：

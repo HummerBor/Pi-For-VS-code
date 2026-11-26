@@ -23,7 +23,7 @@ import { dirname, join } from "path";
 
 /** 每个 bundle 的文件清单：index.ts 是存在性判据（没有它就不是一个可加载的扩展目录） */
 const BUNDLES: Array<{ name: string; files: string[] }> = [
-	{ name: "subagent", files: ["index.ts", "agents.ts", "runsLedger.ts", "harness.json"] },
+	{ name: "subagent", files: ["index.ts", "agents.ts", "names.ts", "runsLedger.ts", "harness.json"] },
 	{ name: "memory", files: ["index.ts", "digest.ts", "harness.json"] },
 ];
 let synced = false;

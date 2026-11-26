@@ -21,7 +21,15 @@ import { getAgentDir } from "@earendil-works/pi-coding-agent";
 
 export interface RunRecord {
 	handle: string;
+	/** 展示名 = 「职务 · 代号」（names.ts 决定，永不由调用方决定）。
+	 *  老记录（v27 以前）这里可能是调用方传的任务名——读的时候兼容，不做迁移 */
 	agent: string;
+	/** 代号（v28 新增）：老记录没有，读时回落 agent */
+	codeName?: string;
+	/** 调用方传的 name（任务名/补充说明）：只做显示，不替代代号（v28 新增） */
+	label?: string;
+	/** 会话文件已被清理（v28）：状态与结论还在，转录没了（省磁盘用的） */
+	pruned?: boolean;
 	model?: string;
 	task: string;
 	cwd: string;
@@ -183,5 +191,126 @@ export function reconcileRuns(): void {
 			endedAt: rec.endedAt ?? Date.now(),
 			deathReason: rec.deathReason ?? classifyDeath(rec),
 		});
+	}
+}
+
+// ── 清理（2026-11-26 用户实报「子agent的交接文档没被清理」）────────────────────
+//
+// 现状证据：sessions/subagents 到 11-26 已 1.6GB（world 一个项目 1.4GB），
+// 274 条台账里 completed 238 / killed 24 / failed 11，最早 10-30 —— 一份没回收。
+//
+// 口径（三条，别再放宽）：
+//   1. **只回收终态**（completed/failed/killed/orphaned）。running/orphaned-但子还活着 一律不碰。
+//   2. **只删会话目录，不删台账**：台账 2KB，是「这一单跑过」的账；转录（jsonl，占 99.9% 空间）
+//      过保留期就删，台账打 `pruned:true`，浮窗里那行还在（点开提示已归档，不是凭空消失）。
+//   3. **默认 dry-run**：函数默认不改盘，只有 `dryRun:false` 才真删；启动时那次自动清理
+//      也走同一个函数（保留期默认 7 天，可用环境变量 SUBAGENT_KEEP_DAYS 覆盖）。
+
+export interface PruneOptions {
+	/** 保留天数（终态 startedAt 早于 now - keepDays 才回收）。默认 7 */
+	keepDays?: number;
+	/** true = 只算不删（默认）；false = 真删 */
+	dryRun?: boolean;
+	/** 注入「现在」（测试用） */
+	now?: number;
+}
+
+export interface PruneResult {
+	dryRun: boolean;
+	keepDays: number;
+	checked: number;
+	/** 被清理（或将被清理）的 handle */
+	handles: string[];
+	/** 省下的字节数（dry-run 时是估算值） */
+	freedBytes: number;
+	/** 会话目录不存在/已 pruned 的条目数 */
+	alreadyGone: number;
+}
+
+function dirSize(p: string): number {
+	let total = 0;
+	let st: fs.Stats;
+	try {
+		st = fs.statSync(p);
+	} catch {
+		return 0;
+	}
+	if (st.isFile()) return st.size;
+	let entries: fs.Dirent[];
+	try {
+		entries = fs.readdirSync(p, { withFileTypes: true });
+	} catch {
+		return 0;
+	}
+	for (const e of entries) total += dirSize(path.join(p, e.name));
+	return total;
+}
+
+/** 终态才可回收（running / orphaned-but-alive 一律不动） */
+function isTerminal(rec: RunRecord): boolean {
+	return rec.status === "completed" || rec.status === "failed" || rec.status === "killed" || rec.status === "orphaned";
+}
+
+/** 子会话目录：优先用台账里记的 sessionDir（老记录可能没记 → 用 runDirFor 重算） */
+function sessionDirOf(rec: RunRecord): string {
+	return rec.sessionDir || runDirFor(rec.handle, rec.cwd);
+}
+
+/**
+ * 回收过期的子 agent 会话目录（台账保留，打 pruned 标记）。
+ * 默认 dryRun=true —— 先报能省多少，再决定删不删。
+ */
+export function pruneRuns(opts: PruneOptions = {}): PruneResult {
+	const keepDays = Number.isFinite(opts.keepDays) ? Number(opts.keepDays) : 7;
+	const dryRun = opts.dryRun !== false;
+	const now = typeof opts.now === "number" ? opts.now : Date.now();
+	const cutoff = now - keepDays * 24 * 60 * 60 * 1000;
+
+	const result: PruneResult = { dryRun, keepDays, checked: 0, handles: [], freedBytes: 0, alreadyGone: 0 };
+	let all: RunRecord[] = [];
+	try {
+		all = readAllRuns();
+	} catch {
+		return result;
+	}
+	for (const rec of all) {
+		if (!isTerminal(rec)) continue;
+		result.checked += 1;
+		const at = rec.endedAt || rec.startedAt || 0;
+		if (!at || at > cutoff) continue;
+		const dir = sessionDirOf(rec);
+		const bytes = dirSize(dir);
+		if (bytes === 0) {
+			// 目录已没了（上次清过/本来没落盘）：补打标记，别每次扫都算一遍
+			result.alreadyGone += 1;
+			if (!dryRun && !rec.pruned) writeRecord({ ...rec, pruned: true });
+			continue;
+		}
+		result.handles.push(rec.handle);
+		result.freedBytes += bytes;
+		if (dryRun) continue;
+		try {
+			fs.rmSync(dir, { recursive: true, force: true });
+			writeRecord({ ...rec, pruned: true, endedAt: rec.endedAt ?? now });
+		} catch {
+			/* 删不掉（占用/权限）就下次再说，绝不抛 */
+		}
+	}
+	return result;
+}
+
+/** 启动时自动清一次（静默；保留期默认 7 天，可 SUBAGENT_KEEP_DAYS 覆盖，设 0 关闭） */
+export function autoPruneRuns(): void {
+	try {
+		const raw = process.env.SUBAGENT_KEEP_DAYS;
+		const keepDays = raw === undefined ? 7 : Number(raw);
+		if (!Number.isFinite(keepDays) || keepDays <= 0) return;
+		const r = pruneRuns({ keepDays, dryRun: false });
+		if (r.handles.length > 0) {
+			// 只写一行日志：清理是背景动作，不许刷屏、不许阻塞启动
+			console.error(`[subagent] pruned ${r.handles.length} run dirs (>${keepDays}d), freed ${(r.freedBytes / 1048576).toFixed(1)}MB`);
+		}
+	} catch {
+		/* 清理失败不影响派单 */
 	}
 }

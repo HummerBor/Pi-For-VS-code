@@ -21,6 +21,15 @@ assert.ok(fs.existsSync(path.join(dst, "agents.ts")), "① 首装应拷入 agent
 assert.ok(fs.existsSync(path.join(dst, "runsLedger.ts")), "① 首装应拷入 runsLedger.ts");
 assert.ok(fs.existsSync(path.join(dst, "harness.json")), "① 首装应拷入 harness.json");
 
+// ①b 清单完整性：harness/subagent 里每个 .ts 都必须在同步清单里。
+// 【2026-11-26 差点发事故】新增 names.ts 时忘了加进 ensureSubagentHarness 的 BUNDLES，
+// 本地开发直接读源码不会报错，但装到用户机器上只是“没拷那个文件” →
+// 扩展 import ./names.ts 失败 → 整个 subagent 工具报错。这条断言就是拦它的。
+const srcDir = path.join(import.meta.dirname, "../../harness/subagent");
+const srcTs = fs.readdirSync(srcDir).filter((f) => f.endsWith(".ts"));
+const missing = srcTs.filter((f) => !fs.existsSync(path.join(dst, f)));
+assert.deepEqual(missing, [], `① 同步清单漏了：${missing.join(", ")}`);
+
 // ② 版本门：同版本不覆盖（本地修改存活）
 const marker = "\n// local-tweak-probe\n";
 fs.appendFileSync(path.join(dst, "index.ts"), marker);
