@@ -244,3 +244,20 @@ SDK 侧（对话），登录终端必须找**真 node**：`piSdk.findNodeRuntime
 - 处置：撞到后必须 `git add -- <自己的文件>` 对齐，`git diff --cached --stat` 为空才算干净；
   提交后一律 `git show --stat HEAD` 自检文件集；协作中禁用 `git add -A`，用 pathspec 直提。
 - 结论：收单记账、批量改动这类写操作**串行做**，别并发提交。
+
+## 二十、subagent 续跑语义与 harness 语法守卫（2026-11-26 工单46）
+
+**续跑**：`subagent({ resumeHandle, task })` 复用旧 handle + 旧 `--session-dir`，启动参数是 `--session <旧 jsonl 绝对路径>`
+——**不用 `-c`**（探针实测：`-c` 按 cwd 找最近一条，目录空或 cwd 不一致就**静默新建**会话，正是要禁的）。
+prompt 只发本轮新 task（旧 task 已在会话里）；只支持 async；硬错误（handle 不存在 / 还在跑 / 转录已 pruned /
+目录没了 / 目录里无 jsonl）一律拒、不落新单；不做自动续跑（content_filter 越续越脏，必须人工决定）。
+
+**部署断层（真机踩过，白烧一单）**：harness 改动要先同步运行副本 `<agentDir>/extensions/subagent`，判据是
+`harness.json` 的 version——**版本相同则永不重拷**，所以任何行为变更都必须 bump version，且重启面板才生效。
+仓库已是 v31 带 resumeHandle、运行副本还是 v30 时，`resumeHandle` 参数被工具 schema **静默丢弃**（pi 不报未知参数），
+直接退化成新派一单。**判别真假续跑只看返回台词**：「已续跑 <旧 handle>」= 真续跑，「已派出 <新 handle>」= 退化成新单。
+
+**语法守卫**：`tsconfig.json` 的 include 只有 `src`，`harness/**` 不在 tsc 视野内——v30 带着两处语法错误
+（缺逗号、单引号里未转义 `pi's`）进了主干还能 bump 版本，直到工单46 才发现；`node --experimental-strip-types
+--check` 也抓不到（实测 PARSE OK）。现在 `scripts/test/harnessParse.test.mjs` 用 TypeScript 解析器的
+`parseDiagnostics` 遍历 `harness/**/*.ts`（带内联坏字面量的反向用例），挂进 `npm run compile` 的 `check:harness` 步。

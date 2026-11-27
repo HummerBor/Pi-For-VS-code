@@ -25,7 +25,7 @@ import type { RunRecord } from "./runsLedger.ts";
 export interface ResumePlan {
 	ok: true;
 	record: RunRecord;
-	/** 复用目录里最新的那份会话文件（-c 由 pi 自己挑同目录最近一条，这里只做存在性校验） */
+	/** 复用目录里最新的那份会话文件，以 `--session <绝对路径>` 显式传回（不用 `-c`：探针实测它按 cwd 找、静默新建会话） */
 	sessionFile: string;
 	/** 这是第几次续跑（台账 resumeCount 的下一值） */
 	resumeCount: number;
