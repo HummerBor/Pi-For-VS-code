@@ -40,6 +40,40 @@
 
 > 历史：工单33 判死、工单32 收单存查（两单全文均已迁 归档.md）。
 
+## 工单46：子 agent 中断后能「接着跑」（resume），不再重开
+
+> **状态：施工完成待验收（2026-11-26）**。用户实报原话：「每次子agent中断好像都是重开继续啊？不能接着了吗？」
+> → 追问后拍板：「A 肯定他妈的得能『继续』啊，重开多费钱」。
+
+**背景**：派单每次 `newHandle()` + 新 `--session-dir`，402/断线/被杀之后没有任何入口能挂回那条子会话，
+只能新开一单、靠 worktree + REPORT 人肉补上下文——代码不用重做，但否决过的方案/踩过的坑/边界全丢（白烧一份 token）。
+转录其实没丢：`<agentDir>/sessions/subagents/<项目slug>/<handle>/*.jsonl`，台账 `RunRecord.sessionDir` 存着指针。
+
+**范围（已完成）**：
+
+1. **探针先行** `scripts/probe/probe-subagent-resume.mjs`：json 与 rpc 两种模式都实测。结论：
+   续跑用 `--session <旧 jsonl 绝对路径>`（同一文件变长、两轮消息都在、rpc 下 `agent_settled` 正常）；
+   **不用 `-c`**——实测 cwd 不一致或目录为空时 `-c` 会**静默新建一条会话**，正是要禁的。证据见 `.pi/reports/REPORT-t46.md`。
+2. **`subagent` 工具加 `resumeHandle`**（async single）：复用旧 handle + 旧 sessionDir，忽略 agent/name，
+   沿用旧单的 agent 定义/model/displayName/label；prompt 只发本轮新 task（旧 task 已在会话里）。
+   硬错误（handle 不存在 / 还在跑 / 转录 pruned / 目录没了 / 目录里无 jsonl）直接返回错误文本，不落新单。
+3. **台账** `RunRecord` 只增 `resumeCount`/`resumedAt`；保留原 `task`/`startedAt`/`parentSession`，终态字段清掉。
+4. **harness.json 30 → 31**；顺带修掉 v30 里 `subagent_prune` 的两处语法错误（缺逗号 + 单引号内未转义 `pi's`，
+   v30 的 harness 根本解析不了——账单见 REPORT-t46 §四）。
+5. **回归** `npm run test:resume`（12 项：cliArgs 不含 `--name`、四类硬错误、resumeCount 递增、源码断言不换 handle）。
+6. 工具描述补一句：中断的单传 `resumeHandle`，不要重派新 agent。
+
+**边界（明确排除）**：同步路（`runSingleAgent`）不接 resumeHandle（>10 行改动）；面板「失败行加继续按钮」另开单；
+不加自动重试/自动 resume（content_filter 越续越脏，必须人工决定）；不动 `--no-session` 禁令 / `CHILD_EXCLUDE_TOOLS` /
+steer/kill/collect 语义；不删任何子会话 jsonl。
+
+**验证**：`npm run compile` 全绿；`test:harness` 15/15、`test:resume` 12/12、`subagentLedger` 4/4、`test:liveness` 10/10；
+探针实测 json 7→9 行、rpc 9→11 行且是同一个 jsonl（REPORT-t46 §二）。
+
+**待验收（真机）**：① 故意 kill 一单后 `subagent({resumeHandle, task})`，面板同一行继续、转录接上上下文；
+② 续跑后 `subagent_collect` 能取到本轮结果；③ 台账 `resumeCount` 递增且 `task`/`startedAt` 没被覆盖。
+
+
 ## 攒包小刀（随下一版，可与任意工单顺带，不许混笔）
 
 > 2026-11-19 攒包：① `slim-subagent-frames.mjs` 干跑默认扫 4.1GB 真实会话根，无进度提示会像卡死 → 加一行进度（已扫 N/M）；

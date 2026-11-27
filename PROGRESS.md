@@ -40,3 +40,4 @@
 | 记忆机制 | `harness/memory/{index.ts,digest.ts}` + `harness/memory/harness.json` v1 |
 | 工单索引 | `归档.md`（只存结论 + commit） |
 | 交接会话 jsonl | `~/.pi/agent/sessions/--D--work-docs-pi test-pi-vscode--/2026-11-18T08-29-53-267Z_01a1edc6-d4f3-75ed-8bf3-21e0eb1ca403.jsonl` |
+2026-11-26 ✅ 工单46 子agent resume 落地（harness v31）→ 下一步：总监验收+真机续跑

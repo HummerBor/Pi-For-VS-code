@@ -213,7 +213,8 @@
     "ship": "node scripts/release/bump-from-market.mjs && npm run release && node scripts/release/publish.js",
     "watch": "tsc -watch -p ./",
     "clean:vsix": "node scripts/build/clean-vsix.mjs",
-    "test:harness": "node --experimental-transform-types --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --disable-warning=ExperimentalWarning scripts/test/subagentHarness.test.mjs"
+    "test:harness": "node --experimental-transform-types --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --disable-warning=ExperimentalWarning scripts/test/subagentHarness.test.mjs",
+    "test:resume": "node --experimental-transform-types --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --disable-warning=ExperimentalWarning scripts/test/subagentResume.test.mjs"
   },
   "devDependencies": {
     "@earendil-works/pi-coding-agent": "^1.5.0",

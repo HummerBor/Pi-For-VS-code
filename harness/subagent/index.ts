@@ -31,11 +31,13 @@ import { Container, Markdown, Spacer, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { type AgentConfig, type AgentScope, discoverAgents } from "./agents.ts";
 import { cleanDisplayName, resolveRunNames } from "./names.ts";
+import { inferAgentName, planResume, resumeCliArgs } from "./resume.ts";
 import {
 	classifyDeath,
 	markRun,
 	pruneRuns,
 	readAllRuns,
+	readRecord,
 	reconcileRuns,
 	runDirFor,
 	writeRecord,
@@ -738,7 +740,16 @@ function pushDisplayMessage(list: Message[], msg: Message): void {
 function startAsyncRun(
 	pi: ExtensionAPI,
 	run: AsyncRun,
-	opts: { cwd: string; cliArgs: string[]; task: string; onClosed?: () => void },
+	opts: {
+		cwd: string;
+		cliArgs: string[];
+		task: string;
+		/** 续跑（工单46）：台账首写时追加 resumeCount/resumedAt；老 task/startedAt/parentSession
+		 *  由 run 字段带过来（续跑不是新单，不覆盖）。终态字段（endedAt/error/deathReason/
+		 *  exitCode/killRequested）不写 → 自然清掉，不会带着上一轮的“已完成”回来 */
+		resume?: { count: number; resumedAt: number };
+		onClosed?: () => void;
+	},
 ): void {
 	const invocation = getPiInvocation(opts.cliArgs, opts.cwd);
 	const proc = spawn(invocation.command, invocation.args, {
@@ -765,6 +776,7 @@ function startAsyncRun(
 			startedAt: run.startedAt,
 			status: "running",
 			reported: false,
+			...(opts.resume ? { resumeCount: opts.resume.count, resumedAt: opts.resume.resumedAt } : {}),
 		});
 	} catch {
 		/* 台账失败不阻派单 */
@@ -1172,6 +1184,12 @@ const SubagentParams = Type.Object({
 	),
 	cwd: Type.Optional(Type.String({ description: "Working directory for the agent process (single mode)" })),
 	name: Type.Optional(NameSchema),
+	resumeHandle: Type.Optional(
+		Type.String({
+			description:
+				'中断后接着跑：传旧 run 的 handle（见 subagent_list），复用它的会话目录与会话文件（pi 原生 `-c`），不重读上下文、不新建一单。传了它 agent/name 一律忽略（沿用旧单的 agent 定义、model、展示名、label）；task 只写「接下来继续做什么」，旧 task 已在会话里，不要重发。只支持 single（后台）模式。',
+		}),
+	),
 	async: Type.Optional(
 		Type.Boolean({
 			description:
@@ -1198,6 +1216,7 @@ export default function (pi: ExtensionAPI) {
 			// 押在队列里（用户看到的就是「Working… 排队 1 条」），比干完活就收手更慢。
 			// 模型没这个先验就会自己发明 sleep 轮询，工具描述是唯一能说清的地方。
 			"After an async dispatch: do NOT poll. No subagent_list loops, no `sleep N` / wait commands to \"check later\", no busy-waiting of any kind. Just finish what you were doing and end your turn — the completion/failure message is delivered automatically and starts a new turn. Polling keeps the turn busy, which holds that message in the queue (it is only delivered at a turn boundary), so waiting actively makes you later.",
+			"To continue an interrupted run (402/断线/killed) pass resumeHandle — it reuses the same session, no re-reading. Do not re-dispatch a fresh agent for an interrupted run.",
 			`Default agent scope is "user" (from ${path.join(getAgentDir(), "agents")}).`,
 			`To enable project-local agents in ${CONFIG_DIR_NAME}/agents, set agentScope: "both" (or "project").`,
 		].join(" "),
@@ -1227,7 +1246,7 @@ export default function (pi: ExtensionAPI) {
 					results,
 				});
 
-			if (modeCount !== 1) {
+			if (!params.resumeHandle && modeCount !== 1) {
 				const available = agents.map((a) => `${a.name} (${a.source})`).join(", ") || "none";
 				return {
 					content: [
@@ -1268,6 +1287,149 @@ export default function (pi: ExtensionAPI) {
 							details: makeDetails(hasChain ? "chain" : hasTasks ? "parallel" : "single")([]),
 						};
 				}
+			}
+
+			// ── A3：续跑（工单46，2026-11-26）——复用旧 handle + 旧 sessionDir，`-c` 接着上下文跑 ──
+			// 用户拍板口径：「A 肯定他妈的得能『继续』啊，重开多费钱」。派单本来的做法是每次
+			// newHandle()+新目录，于是 402/断线/被杀之后只能新开一单、靠 worktree+REPORT 人肉补上下文：
+			// 代码不用重做，但否决过的方案/踩过的坑/边界全丢（= 白烧一份 token）。
+			// 这里不换 handle（面板/浮窗按 handle 打开转录，换 handle 就指不到旧转录了）。
+			// 只做 async single：同步路要同时改 runSingleAgent 的 handle/台账/参数三处，超过 10 行，
+			// 按工单口径明确排除（见 REPORT-t46 遗留）。
+			if (params.resumeHandle) {
+				const resumeHandle = params.resumeHandle;
+				if (hasChain || hasTasks) {
+					return {
+						content: [{ type: "text", text: "resumeHandle 只支持 single 模式（续一场已有的子会话）。" }],
+						details: makeDetails("single")([]),
+					};
+				}
+				if (params.async === false) {
+					return {
+						content: [
+							{
+								type: "text",
+								text: "resumeHandle 只支持后台(async)模式：续跑是长任务，同步续跑会把主回合占满。",
+							},
+						],
+						details: makeDetails("single")([]),
+					};
+				}
+				if (!params.task) {
+					return {
+						content: [
+							{
+								type: "text",
+								// 旧 task 已经在那条会话里了：再发一遍既费 token 又会把上下文弄重复
+								text: `续跑 ${resumeHandle} 需要 task：写明「接下来继续做什么」（旧 task 已在会话里，不要重发）。`,
+							},
+						],
+						details: makeDetails("single")([]),
+					};
+				}
+				// 硬错误一律拒（不许静默落成新单）：handle 不存在 / 还在跑 / 转录已清 / 目录没了 / 没 jsonl
+				const plan = planResume(resumeHandle, {
+					readRecord,
+					isLive: (h) => asyncRuns.get(h)?.status === "running",
+				});
+				if (!plan.ok) {
+					return { content: [{ type: "text", text: plan.error }], details: makeDetails("single")([]) };
+				}
+				const rec = plan.record;
+				// 沿用旧单的 agent 定义（台账只存了展示名，反推回注册名再查一次）
+				const resumeAgentName = inferAgentName(rec);
+				const agent =
+					agents.find((a) => a.name === resumeAgentName) ?? agents.find((a) => a.name === "worker");
+				if (!agent) {
+					const available = agents.map((a) => a.name).join(", ") || "none";
+					return {
+						content: [
+							{
+								type: "text",
+								text: `不能续跑 ${rec.handle}：找不到原 agent 定义「${resumeAgentName}」（现有：${available}）`,
+							},
+						],
+						details: makeDetails("single")([]),
+					};
+				}
+				const resumeModel = agent.model ?? dispatchDefaults.model;
+				const run: AsyncRun = {
+					// 不换 handle、不换目录：面板/浮窗按 handle 打开转录，换了就指不到旧转录
+					handle: rec.handle,
+					agent: rec.agent, // 沿用旧展示名（「职务 · 代号」）
+					codeName: rec.codeName,
+					label: rec.label,
+					agentSource: agent.source,
+					agentScope,
+					// 台账保留原 task：这单的「历史任务」没变，新指令只喂给子进程（另传 opts.task）
+					task: rec.task,
+					model: resumeModel,
+					runDir: rec.sessionDir,
+					parentSession: rec.parentSession,
+					startedAt: rec.startedAt, // 续跑不是新单：原 startedAt 不覆盖
+					status: "running",
+					result: {
+						agent: rec.agent,
+						agentSource: agent.source,
+						handle: rec.handle,
+						task: rec.task,
+						exitCode: 0,
+						messages: [], // 本轮新消息：历史正文真值在子会话 jsonl 里（转录页读文件）
+						stderr: "",
+						usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: 0, turns: 0 },
+						model: resumeModel,
+					},
+					sentMsgs: 0,
+					sentFrames: 0,
+					proc: undefined as unknown as ChildProcess,
+				};
+				asyncRuns.set(rec.handle, run);
+				const cliArgs = resumeCliArgs({
+					sessionDir: rec.sessionDir,
+					sessionFile: plan.sessionFile, // 指哪打哪：-c 会按 cwd 找、找不到就静默新建
+					model: resumeModel,
+					tools: agent.tools,
+					excludeTools: CHILD_EXCLUDE_TOOLS, // 孙 agent 封禁（同派单路）
+					thinking: agent.model ? undefined : dispatchDefaults.thinkingLevel,
+				});
+				let tmpPromptDir: string | null = null;
+				let tmpPromptPath: string | null = null;
+				if (agent.systemPrompt?.trim()) {
+					const tmp = await writePromptToTempFile(agent.name, agent.systemPrompt);
+					tmpPromptDir = tmp.dir;
+					tmpPromptPath = tmp.filePath;
+					cliArgs.push("--append-system-prompt", tmpPromptPath);
+				}
+				startAsyncRun(pi, run, {
+					// 用旧记录的 cwd：会话记录的 working directory 是派单那刻的，别拿现在的主 cwd 去猜
+					cwd: rec.cwd || params.cwd || ctx.cwd,
+					cliArgs,
+					task: params.task,
+					resume: { count: plan.resumeCount, resumedAt: Date.now() },
+					onClosed: () => {
+						if (tmpPromptPath)
+							try {
+								fs.unlinkSync(tmpPromptPath);
+							} catch {
+								/* ignore */
+							}
+						if (tmpPromptDir)
+							try {
+								fs.rmdirSync(tmpPromptDir);
+							} catch {
+								/* ignore */
+							}
+					},
+				});
+				return {
+					content: [
+						{
+							type: "text",
+							text: `已续跑 ${rec.handle}（${rec.agent}）：复用旧会话目录（第 ${plan.resumeCount} 次续跑），不重读上下文。\nsubagent_list 查进度 / subagent_collect ${rec.handle} 取结果 / subagent_steer ${rec.handle} 递话 / subagent_kill ${rec.handle} 终止。`,
+						},
+					],
+					details: asyncDetails(run),
+				};
 			}
 
 			// ── A2：异步派发（single 模式专用）——立即返回句柄，子进程后台跑，不绑主回合 signal ──
@@ -2057,7 +2219,7 @@ export default function (pi: ExtensionAPI) {
 			"Reclaim disk from finished subagent runs older than keepDays (default 7). Terminal runs only (completed/failed/killed/orphaned); running is never touched. " +
 			"Default what:\"frames\" deletes only the obsolete frames.jsonl written before v27 (no UI change — the session list never showed it). " +
 			"what:\"sessions\" deletes the whole transcript directory, which REMOVES that run from pi's session list and makes its transcript unreadable — only do it when the user explicitly asks to delete subagent sessions. " +
-			"Ledger records always stay. Default is a DRY RUN — it only reports what would be freed; pass dryRun:false to actually delete."
+			"Ledger records always stay. Default is a DRY RUN — it only reports what would be freed; pass dryRun:false to actually delete.",
 		parameters: Type.Object({
 			keepDays: Type.Optional(
 				Type.Number({ description: "Keep runs newer than this many days. Default 7.", default: 7 }),
@@ -2065,7 +2227,7 @@ export default function (pi: ExtensionAPI) {
 			what: Type.Optional(
 				StringEnum(["frames", "sessions"], {
 					description:
-						'Default "frames" = only delete obsolete frames.jsonl (invisible to the UI). "sessions" = delete transcripts too (they disappear from pi's session list).',
+						'Default "frames" = only delete obsolete frames.jsonl (invisible to the UI). "sessions" = delete transcripts too (they disappear from the pi session list).',
 					default: "frames",
 				}),
 			),

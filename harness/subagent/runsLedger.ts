@@ -51,6 +51,11 @@ export interface RunRecord {
 	killRequested?: boolean;
 	/** 回传主会话是否已发（对账补送的依据，见需求文档 P0-3「回传不丢」） */
 	reported?: boolean;
+	/** 续跑次数（工单46）：`resumeHandle` 每接一次 +1。老的已完成单走到这里不再重开
+	 *  新 handle，而是在原记录上续跑——面板/浮窗按 handle 打开的转录才不会指丢。 */
+	resumeCount?: number;
+	/** 最近一次续跑的时间（工单46）：原 `startedAt` 不覆盖，保留「这单什么时候开始」 */
+	resumedAt?: number;
 }
 
 export function subagentsBase(): string {
