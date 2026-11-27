@@ -42,7 +42,7 @@
 
 ## 工单46：子 agent 中断后能「接着跑」（resume），不再重开
 
-> **状态：施工完成待验收（2026-11-26）**。用户实报原话：「每次子agent中断好像都是重开继续啊？不能接着了吗？」
+> **状态：已验收（`676e3f0`）+ 返修1（`7ebfbc4`）**（2026-11-26）。用户实报原话：「每次子agent中断好像都是重开继续啊？不能接着了吗？」
 > → 追问后拍板：「A 肯定他妈的得能『继续』啊，重开多费钱」。
 
 **背景**：派单每次 `newHandle()` + 新 `--session-dir`，402/断线/被杀之后没有任何入口能挂回那条子会话，
@@ -72,6 +72,16 @@ steer/kill/collect 语义；不删任何子会话 jsonl。
 
 **待验收（真机）**：① 故意 kill 一单后 `subagent({resumeHandle, task})`，面板同一行继续、转录接上上下文；
 ② 续跑后 `subagent_collect` 能取到本轮结果；③ 台账 `resumeCount` 递增且 `task`/`startedAt` 没被覆盖。
+
+**注记（收单，2026-11-26）**：
+
+1. **评定**：compile 绿、`test:resume` 12/12、`test:harness` 15/15、`subagentLedger` 4/4，file set 与声称一致，源码走查通过。
+2. **部署断层是真实风险（真机踩过，白烧一单）**：仓库 v31、运行副本还是 v30 时，`resumeHandle` 被工具 schema
+   **静默丢弃**（pi 不报未知参数），直接退化成新派一单。harness 同步只比 `harness.json` version——**版本相同永不重拷**，
+   所以行为变更必须 bump version 并重启面板。判别真假续跑只看返回台词：「已续跑 <旧 handle>」= 真续跑，「已派出 <新 handle>」= 退化成新单。
+3. **遗留债**：同步路（`runSingleAgent`）不接 resumeHandle；面板「失败行继续按钮」另开单；`agentName` 字段缺失靠展示名反推；未真机续跑一次（只到探针 + 单元 + 源码断言）。
+4. **返修1**（`7ebfbc4`）：补 harness 语法守卫 `scripts/test/harnessParse.test.mjs`（带反向用例）、挂进 `npm run compile` 的 `check:harness`；
+   修 `resume.ts` sessionFile 过期注释；decisions 补 §二十。
 
 
 ## 攒包小刀（随下一版，可与任意工单顺带，不许混笔）
